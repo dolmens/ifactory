@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Alarm, ControlAction, ControlRule, Device, Snapshot, Tag } from "./types";
-import { runSimulation } from "./simulation";
+import { getInjectedFaults, runSimulation } from "./simulation";
 import { initializeMesSchema, seedMesIfNeeded } from "./mes-simulation";
 import { initializeErpSchema, seedErpIfNeeded } from "./erp-simulation";
 
@@ -240,6 +240,7 @@ export function getSnapshot(): Snapshot {
   const alarms = database
     .prepare("SELECT * FROM alarms WHERE status != 'cleared' ORDER BY triggered_at DESC LIMIT 20")
     .all() as Alarm[];
+  const faults = getInjectedFaults(database);
   const rules = database.prepare("SELECT * FROM control_rules ORDER BY priority").all() as ControlRule[];
   const actions = database
     .prepare("SELECT * FROM control_actions ORDER BY created_at DESC LIMIT 20")
@@ -275,6 +276,7 @@ export function getSnapshot(): Snapshot {
     devices,
     tags,
     alarms,
+    faults,
     rules,
     actions,
     charts: {

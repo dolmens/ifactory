@@ -15,6 +15,16 @@ const views: Array<[View, string]> = [
   ["intelligence", "智能"]
 ];
 
+const faultControls = [
+  { code: "coolant_low", title: "冷却液低液位", target: "中央冷却液箱", hint: "限制 CNC 启动" },
+  { code: "spindle_hot", title: "主轴温度过高", target: "加工中心主轴", hint: "启动冷却风机" },
+  { code: "hydraulic_low", title: "液压压力不足", target: "液压站", hint: "保护停机" },
+  { code: "air_high", title: "气源压力偏高", target: "空压机", hint: "打开泄压阀" },
+  { code: "chip_block", title: "排屑机堵转", target: "1# 排屑机", hint: "紧急停机" },
+  { code: "furnace_over", title: "热处理炉超温", target: "热处理炉", hint: "停止加热" },
+  { code: "spindle_vibration", title: "主轴振动偏高", target: "1# CNC 车床", hint: "振动报警" }
+];
+
 export default function ScadaPage() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [view, setView] = useState<View>("overview");
@@ -63,6 +73,18 @@ export default function ScadaPage() {
     await refresh();
   }
 
+  async function injectFault(code: string, action: "inject" | "clear" | "clear_all") {
+    const busyKey = action === "clear_all" ? "fault-all" : `fault-${code}`;
+    setBusy(busyKey);
+    await fetch("/api/scada/faults", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ code, action })
+    });
+    await refresh();
+    setBusy(null);
+  }
+
   return (
     <main className="app-shell">
       <header className="topbar">
@@ -99,7 +121,7 @@ export default function ScadaPage() {
               {view === "overview" && <Overview snapshot={snapshot} setView={setView} />}
               {view === "process" && <Process snapshot={snapshot} command={command} speed={speed} busy={busy} />}
               {view === "devices" && <Devices snapshot={snapshot} command={command} speed={speed} busy={busy} />}
-              {view === "alarms" && <Alarms snapshot={snapshot} ack={ack} />}
+              {view === "alarms" && <Alarms snapshot={snapshot} ack={ack} injectFault={injectFault} busy={busy} />}
               {view === "rules" && <Rules snapshot={snapshot} toggleRule={toggleRule} />}
               {view === "trends" && <Trends snapshot={snapshot} />}
               {view === "intelligence" && <Intelligence snapshot={snapshot} setView={setView} />}
@@ -248,37 +270,79 @@ function Devices({
   );
 }
 
-function Alarms({ snapshot, ack }: { snapshot: Snapshot; ack: (id: number) => void }) {
+function Alarms({
+  snapshot,
+  ack,
+  injectFault,
+  busy
+}: {
+  snapshot: Snapshot;
+  ack: (id: number) => void;
+  injectFault: (code: string, action: "inject" | "clear" | "clear_all") => void;
+  busy: string | null;
+}) {
+  const activeFaults = new Set(snapshot.faults.map((fault) => fault.code));
   return (
-    <section className="panel full-panel">
-      <PanelTitle title="报警与事件" />
-      <div className="table">
-        <div className="table-row table-head">
-          <span>等级</span>
-          <span>报警</span>
-          <span>设备</span>
-          <span>当前值</span>
-          <span>时间</span>
-          <span>状态</span>
+    <div className="view-stack">
+      <section className="panel full-panel">
+        <PanelTitle title="故障注入" action={snapshot.faults.length ? "恢复全部" : undefined} onAction={() => injectFault("", "clear_all")} />
+        <div className="fault-grid">
+          {faultControls.map((fault) => {
+            const active = activeFaults.has(fault.code);
+            const busyKey = `fault-${fault.code}`;
+            return (
+              <article className={`fault-card ${active ? "active" : ""}`} key={fault.code}>
+                <div>
+                  <span>{fault.target}</span>
+                  <strong>{fault.title}</strong>
+                  <small>{fault.hint}</small>
+                </div>
+                <button
+                  disabled={busy === busyKey || busy === "fault-all"}
+                  onClick={() => injectFault(fault.code, active ? "clear" : "inject")}
+                >
+                  {active ? "恢复" : "触发"}
+                </button>
+              </article>
+            );
+          })}
         </div>
-        {snapshot.alarms.map((alarm) => (
-          <div className="table-row" key={alarm.id}>
-            <span className={`severity ${alarm.severity}`}>{severityLabel(alarm.severity)}</span>
-            <span>{alarm.title}</span>
-            <span>{device(snapshot.devices, alarm.device_id)?.name ?? alarm.device_id}</span>
-            <span>{alarm.value?.toFixed(1) ?? "-"}</span>
-            <span>{formatTime(alarm.triggered_at)}</span>
-            <span>
-              {alarm.status === "active" ? (
-                <button className="small-action" onClick={() => ack(alarm.id)}>确认</button>
-              ) : (
-                "已确认"
-              )}
-            </span>
+      </section>
+
+      <section className="panel full-panel">
+        <PanelTitle title="报警与事件" />
+        <div className="table">
+          <div className="table-row table-head">
+            <span>等级</span>
+            <span>报警</span>
+            <span>设备</span>
+            <span>当前值</span>
+            <span>时间</span>
+            <span>状态</span>
           </div>
-        ))}
-      </div>
-    </section>
+          {snapshot.alarms.length ? (
+            snapshot.alarms.map((alarm) => (
+              <div className="table-row" key={alarm.id}>
+                <span className={`severity ${alarm.severity}`}>{severityLabel(alarm.severity)}</span>
+                <span>{alarm.title}</span>
+                <span>{device(snapshot.devices, alarm.device_id)?.name ?? alarm.device_id}</span>
+                <span>{alarm.value?.toFixed(1) ?? "-"}</span>
+                <span>{formatTime(alarm.triggered_at)}</span>
+                <span>
+                  {alarm.status === "active" ? (
+                    <button className="small-action" onClick={() => ack(alarm.id)}>确认</button>
+                  ) : (
+                    "已确认"
+                  )}
+                </span>
+              </div>
+            ))
+          ) : (
+            <div className="empty table-empty">当前无活动报警，可通过上方故障注入触发报警联动。</div>
+          )}
+        </div>
+      </section>
+    </div>
   );
 }
 

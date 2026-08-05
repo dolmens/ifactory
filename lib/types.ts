@@ -79,6 +79,15 @@ export type ControlAction = {
   created_at: string;
 };
 
+export type InjectedFault = {
+  code: string;
+  title: string;
+  device_id: string;
+  tag_id: string;
+  value: number;
+  started_at: string;
+};
+
 export type Snapshot = {
   timestamp: string;
   overview: {
@@ -95,6 +104,7 @@ export type Snapshot = {
   devices: Device[];
   tags: Tag[];
   alarms: Alarm[];
+  faults: InjectedFault[];
   rules: ControlRule[];
   actions: ControlAction[];
   charts: {

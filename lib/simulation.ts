@@ -1,7 +1,102 @@
 import { DatabaseSync } from "node:sqlite";
-import type { Device, Tag } from "./types";
+import type { Device, InjectedFault, Tag } from "./types";
 
 const SECOND_LIMIT = 60 * 60;
+const FAULT_STATE_KEY = "scada_faults";
+
+type FaultState = Record<string, { startedAt: string }>;
+
+type FaultScenario = {
+  code: string;
+  title: string;
+  deviceId: string;
+  tagId: string;
+  alarmCode: string;
+  value: number;
+  recoveryValue: number;
+  jitter: number;
+  message: string;
+};
+
+export const faultScenarios: FaultScenario[] = [
+  {
+    code: "coolant_low",
+    title: "冷却液低液位",
+    deviceId: "coolant-tank-01",
+    tagId: "coolant-level",
+    alarmCode: "COOLANT_LOW",
+    value: 8.8,
+    recoveryValue: 62,
+    jitter: 0.4,
+    message: "注入冷却液低液位，触发 CNC 启动限制和低液位报警。"
+  },
+  {
+    code: "spindle_hot",
+    title: "主轴温度过高",
+    deviceId: "cnc-mill-01",
+    tagId: "mill-spindle-temp",
+    alarmCode: "SPINDLE_HOT",
+    value: 95,
+    recoveryValue: 68,
+    jitter: 1.2,
+    message: "注入加工中心主轴高温，触发冷却风机联动。"
+  },
+  {
+    code: "hydraulic_low",
+    title: "液压压力不足",
+    deviceId: "hydraulic-01",
+    tagId: "hydraulic-pressure",
+    alarmCode: "HYD_LOW",
+    value: 3.6,
+    recoveryValue: 5.6,
+    jitter: 0.08,
+    message: "注入液压压力不足，触发钻孔攻丝单元保护停机。"
+  },
+  {
+    code: "air_high",
+    title: "气源压力偏高",
+    deviceId: "air-compressor-01",
+    tagId: "air-pressure",
+    alarmCode: "AIR_HIGH",
+    value: 0.82,
+    recoveryValue: 0.62,
+    jitter: 0.02,
+    message: "注入气源压力偏高，触发泄压阀联动。"
+  },
+  {
+    code: "chip_block",
+    title: "排屑机堵转",
+    deviceId: "chip-conveyor-01",
+    tagId: "chip-conveyor-load",
+    alarmCode: "CHIP_BLOCK",
+    value: 98,
+    recoveryValue: 44,
+    jitter: 2,
+    message: "注入排屑机堵转负载，触发排屑机停机保护。"
+  },
+  {
+    code: "furnace_over",
+    title: "热处理炉超温",
+    deviceId: "furnace-01",
+    tagId: "furnace-temp",
+    alarmCode: "FURNACE_OVER",
+    value: 768,
+    recoveryValue: 680,
+    jitter: 4,
+    message: "注入热处理炉超温，触发加热停止保护。"
+  },
+  {
+    code: "spindle_vibration",
+    title: "主轴振动偏高",
+    deviceId: "cnc-lathe-01",
+    tagId: "lathe-vibration",
+    alarmCode: "SPINDLE_VIB",
+    value: 10.8,
+    recoveryValue: 3.4,
+    jitter: 0.25,
+    message: "注入 1# CNC 车床主轴振动偏高报警。"
+  }
+];
 
 export function runSimulation(database: DatabaseSync) {
   const nowMs = Date.now();
@@ -66,6 +161,7 @@ function updateDeviceStates(database: DatabaseSync, now: string) {
 function updateTagValues(database: DatabaseSync, now: string) {
   const devices = Object.fromEntries((database.prepare("SELECT * FROM devices").all() as Device[]).map((device) => [device.id, device]));
   const tags = database.prepare("SELECT * FROM tags WHERE enabled = 1").all() as Tag[];
+  const faults = readFaultState(database);
   const update = database.prepare("UPDATE tags SET current_value = ? WHERE id = ?");
   const insertReading = database.prepare("INSERT INTO tag_readings(tag_id, value, granularity, recorded_at) VALUES (?, ?, 'second', ?)");
 
@@ -140,6 +236,7 @@ function updateTagValues(database: DatabaseSync, now: string) {
         next = clamp(next + jitter(1), 0, 100);
     }
 
+    next = applyFaultOverride(tag.id, next, faults);
     next = round(next, tag.unit === "MPa" ? 2 : 1);
     update.run(next, tag.id);
     insertReading.run(tag.id, next, now);
@@ -262,6 +359,78 @@ export function setManualSpeed(database: DatabaseSync, deviceId: string, targetS
   return { ok: true };
 }
 
+export function injectFault(database: DatabaseSync, faultCode: string) {
+  const scenario = faultScenarios.find((item) => item.code === faultCode);
+  if (!scenario) {
+    return { ok: false, message: "故障类型不存在" };
+  }
+
+  const now = new Date().toISOString();
+  const state = readFaultState(database);
+  state[scenario.code] = state[scenario.code] ?? { startedAt: now };
+  writeFaultState(database, state, now);
+  database.prepare("UPDATE tags SET current_value = ? WHERE id = ?").run(scenario.value, scenario.tagId);
+  database
+    .prepare("INSERT INTO tag_readings(tag_id, value, granularity, recorded_at) VALUES (?, ?, 'second', ?)")
+    .run(scenario.tagId, scenario.value, now);
+  insertAction(database, null, scenario.deviceId, "manual", "inject_fault", null, scenario.code, scenario.value, "success", scenario.message, now);
+  return { ok: true, faults: getInjectedFaults(database) };
+}
+
+export function clearInjectedFault(database: DatabaseSync, faultCode: string) {
+  const scenario = faultScenarios.find((item) => item.code === faultCode);
+  if (!scenario) {
+    return { ok: false, message: "故障类型不存在" };
+  }
+
+  const now = new Date().toISOString();
+  const state = readFaultState(database);
+  delete state[scenario.code];
+  writeFaultState(database, state, now);
+  database.prepare("UPDATE tags SET current_value = ? WHERE id = ?").run(scenario.recoveryValue, scenario.tagId);
+  database
+    .prepare("INSERT INTO tag_readings(tag_id, value, granularity, recorded_at) VALUES (?, ?, 'second', ?)")
+    .run(scenario.tagId, scenario.recoveryValue, now);
+  clearAlarm(database, scenario.alarmCode, now);
+  insertAction(database, null, scenario.deviceId, "manual", "clear_fault", scenario.code, null, scenario.recoveryValue, "success", `恢复${scenario.title}注入。`, now);
+  return { ok: true, faults: getInjectedFaults(database) };
+}
+
+export function clearAllInjectedFaults(database: DatabaseSync) {
+  const now = new Date().toISOString();
+  const state = readFaultState(database);
+  for (const code of Object.keys(state)) {
+    const scenario = faultScenarios.find((item) => item.code === code);
+    if (!scenario) continue;
+    database.prepare("UPDATE tags SET current_value = ? WHERE id = ?").run(scenario.recoveryValue, scenario.tagId);
+    database
+      .prepare("INSERT INTO tag_readings(tag_id, value, granularity, recorded_at) VALUES (?, ?, 'second', ?)")
+      .run(scenario.tagId, scenario.recoveryValue, now);
+    clearAlarm(database, scenario.alarmCode, now);
+    insertAction(database, null, scenario.deviceId, "manual", "clear_fault", scenario.code, null, scenario.recoveryValue, "success", `恢复${scenario.title}注入。`, now);
+  }
+  writeFaultState(database, {}, now);
+  return { ok: true, faults: [] };
+}
+
+export function getInjectedFaults(database: DatabaseSync): InjectedFault[] {
+  const state = readFaultState(database);
+  return Object.entries(state)
+    .map(([code, value]) => {
+      const scenario = faultScenarios.find((item) => item.code === code);
+      if (!scenario) return null;
+      return {
+        code: scenario.code,
+        title: scenario.title,
+        device_id: scenario.deviceId,
+        tag_id: scenario.tagId,
+        value: scenario.value,
+        started_at: value.startedAt
+      };
+    })
+    .filter((item): item is InjectedFault => Boolean(item));
+}
+
 export function acknowledgeAlarm(database: DatabaseSync, alarmId: number) {
   const now = new Date().toISOString();
   database
@@ -353,6 +522,37 @@ function insertAction(
       "INSERT INTO control_actions(rule_id, device_id, source, action_type, from_state, to_state, setpoint_value, result, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .run(ruleId, deviceId, source, actionType, fromState, toState, setpointValue, result, message, now);
+}
+
+function applyFaultOverride(tagId: string, value: number, faults: FaultState) {
+  const scenario = faultScenarios.find((item) => item.tagId === tagId && faults[item.code]);
+  if (!scenario) {
+    return value;
+  }
+  return scenario.value + jitter(scenario.jitter);
+}
+
+function readFaultState(database: DatabaseSync): FaultState {
+  const row = database.prepare("SELECT value_json FROM simulation_state WHERE key = ?").get(FAULT_STATE_KEY) as
+    | { value_json: string }
+    | undefined;
+  if (!row) {
+    return {};
+  }
+  try {
+    const parsed = JSON.parse(row.value_json) as FaultState;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeFaultState(database: DatabaseSync, state: FaultState, now: string) {
+  database
+    .prepare(
+      "INSERT INTO simulation_state(key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at"
+    )
+    .run(FAULT_STATE_KEY, JSON.stringify(state), now);
 }
 
 function tagValue(database: DatabaseSync, tagId: string) {

@@ -634,6 +634,68 @@ a {
   text-align: center;
 }
 
+.fault-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(180px, 1fr));
+  gap: 12px;
+}
+
+.fault-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 96px;
+  padding: 13px;
+  border: 1px solid rgba(125, 167, 204, 0.2);
+  background:
+    linear-gradient(135deg, rgba(36, 209, 255, 0.08), transparent 48%),
+    rgba(255, 255, 255, 0.03);
+}
+
+.fault-card.active {
+  border-color: rgba(251, 113, 133, 0.58);
+  background:
+    linear-gradient(135deg, rgba(251, 113, 133, 0.18), transparent 54%),
+    rgba(255, 255, 255, 0.04);
+  box-shadow: inset 0 0 0 1px rgba(251, 113, 133, 0.12), 0 0 30px rgba(251, 113, 133, 0.08);
+}
+
+.fault-card span,
+.fault-card small {
+  display: block;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.fault-card strong {
+  display: block;
+  margin: 6px 0;
+  font-size: 15px;
+}
+
+.fault-card.active strong {
+  color: var(--red);
+}
+
+.fault-card button {
+  min-width: 58px;
+  padding: 8px 12px;
+}
+
+.fault-card.active button {
+  border-color: rgba(251, 113, 133, 0.48);
+  color: var(--red);
+}
+
+.table-empty {
+  min-height: 92px;
+  display: grid;
+  place-items: center;
+  border: 1px dashed rgba(125, 167, 204, 0.22);
+  background: rgba(255, 255, 255, 0.025);
+}
+
 .device-grid,
 .rule-grid {
   display: grid;
@@ -2233,7 +2295,8 @@ a {
   }
 
   .device-grid,
-  .rule-grid {
+  .rule-grid,
+  .fault-grid {
     grid-template-columns: repeat(2, minmax(230px, 1fr));
   }
 
@@ -2287,6 +2350,7 @@ a {
   .metric-grid,
   .device-grid,
   .rule-grid,
+  .fault-grid,
   .trend-grid,
   .report-grid,
   .prompt-grid,
