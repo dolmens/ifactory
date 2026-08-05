@@ -679,13 +679,31 @@ a {
 }
 
 .fault-card button {
-  min-width: 58px;
-  padding: 8px 12px;
+  min-width: 44px;
+  height: 44px;
+  padding: 0;
+  font-size: 20px;
+  line-height: 1;
 }
 
 .fault-card.active button {
   border-color: rgba(251, 113, 133, 0.48);
   color: var(--red);
+}
+
+.fault-action span {
+  display: inline-grid;
+  place-items: center;
+  transform: translateY(-1px);
+}
+
+.fault-card:not(.active) .fault-action {
+  border-color: rgba(251, 191, 36, 0.46);
+  background: rgba(251, 191, 36, 0.08);
+}
+
+.fault-card:not(.active) .fault-action:hover {
+  box-shadow: 0 0 18px rgba(251, 191, 36, 0.2);
 }
 
 .table-empty {

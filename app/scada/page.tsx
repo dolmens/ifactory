@@ -298,10 +298,13 @@ function Alarms({
                   <small>{fault.hint}</small>
                 </div>
                 <button
+                  className="fault-action"
                   disabled={busy === busyKey || busy === "fault-all"}
+                  title={active ? "恢复故障" : "拉响警报"}
+                  aria-label={active ? `恢复${fault.title}` : `拉响${fault.title}警报`}
                   onClick={() => injectFault(fault.code, active ? "clear" : "inject")}
                 >
-                  {active ? "恢复" : "触发"}
+                  <span aria-hidden="true">{active ? "↺" : "⚠️"}</span>
                 </button>
               </article>
             );
