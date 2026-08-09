@@ -46,7 +46,7 @@
   position: relative;
   z-index: 8;
   display: grid;
-  grid-template-columns: minmax(230px, 0.38fr) minmax(180px, 1fr) auto;
+  grid-template-columns: minmax(220px, 0.34fr) auto minmax(180px, 1fr) auto;
   gap: 24px;
   align-items: center;
   padding: clamp(14px, 2vh, 22px) 36px 0;
@@ -68,6 +68,30 @@
   color: #5b6170;
   font-size: 13px;
   font-weight: 800;
+}
+
+.moduleNav {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.moduleNav a {
+  min-width: 86px;
+  padding: 10px 14px;
+  border: 1px solid rgba(117, 84, 233, 0.24);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.72);
+  color: #5b6170;
+  font-size: 14px;
+  font-weight: 800;
+  text-align: center;
+}
+
+.moduleNav a.activeModule {
+  border-color: rgba(117, 84, 233, 0.58);
+  background: rgba(117, 84, 233, 0.12);
+  color: #6a46e6;
 }
 
 .progressTrack {

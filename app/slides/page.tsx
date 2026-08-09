@@ -97,6 +97,12 @@ export default function SlidesPage() {
           <span className={styles.systemLabel}>企业智能体解决方案</span>
           <strong>{current.kicker}</strong>
         </div>
+        <nav className={styles.moduleNav} aria-label="一级模块">
+          <a className={styles.activeModule} href="/slides">演示文档</a>
+          <a href="/scada">SCADA</a>
+          <a href="/mes">MES</a>
+          <a href="/erp">ERP</a>
+        </nav>
         <div className={styles.progressTrack} aria-hidden="true">
           <span style={{ width: progress }} />
         </div>

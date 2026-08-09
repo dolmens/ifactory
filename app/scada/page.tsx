@@ -94,6 +94,7 @@ export default function ScadaPage() {
           <h1>工业数字化平台</h1>
         </div>
         <nav className="module-nav" aria-label="一级模块">
+          <a className="module-pill" href="/slides">演示文档</a>
           <a className="module-pill active" href="/scada">SCADA</a>
           <a className="module-pill" href="/mes">MES</a>
           <a className="module-pill" href="/erp">ERP</a>
