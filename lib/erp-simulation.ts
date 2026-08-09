@@ -14,6 +14,7 @@ import type {
   ErpSnapshot,
   ErpSupplier
 } from "./erp-types";
+import { getErpAiAgents, getErpAiDecisions } from "./erp-ai";
 
 type ItemSeed = {
   code: string;
@@ -370,6 +371,8 @@ export function getErpSnapshot(database: DatabaseSync): ErpSnapshot {
     arInvoices: arSnapshot(database),
     apInvoices: apSnapshot(database),
     margins: marginSnapshot(database),
+    aiAgents: getErpAiAgents(database),
+    aiDecisions: getErpAiDecisions(database),
     charts: {
       salesTrend: salesTrend(database),
       purchaseTrend: purchaseTrend(database),

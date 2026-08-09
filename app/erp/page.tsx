@@ -6,6 +6,8 @@ import ThemeToggle from "@/app/theme-toggle";
 import type {
   ErpApInvoice,
   ErpArInvoice,
+  ErpAiAgent,
+  ErpAiDecision,
   ErpBomLine,
   ErpCustomer,
   ErpInventoryBalance,
@@ -20,6 +22,7 @@ import type {
 } from "@/lib/erp-types";
 
 type View = "overview" | "customers" | "sales" | "items" | "bom" | "suppliers" | "purchase" | "inventory" | "finance" | "margin" | "intelligence";
+type ConversationMessage = { id: string; role: "user" | "assistant"; content: string };
 
 const views: Array<[View, string]> = [
   ["overview", "总览"],
@@ -94,7 +97,7 @@ export default function ErpPage() {
               {view === "inventory" && <Inventory balances={snapshot.inventory} movements={snapshot.movements} />}
               {view === "finance" && <Finance ar={snapshot.arInvoices} ap={snapshot.apInvoices} snapshot={snapshot} />}
               {view === "margin" && <Margin margins={snapshot.margins} snapshot={snapshot} />}
-              {view === "intelligence" && <Intelligence snapshot={snapshot} setView={setView} />}
+              {view === "intelligence" && <Intelligence snapshot={snapshot} setView={setView} refresh={refresh} />}
             </>
           )}
         </section>
@@ -103,15 +106,18 @@ export default function ErpPage() {
   );
 }
 
-function Intelligence({ snapshot, setView }: { snapshot: ErpSnapshot; setView: (view: View) => void }) {
+function Intelligence({ snapshot, setView, refresh }: { snapshot: ErpSnapshot; setView: (view: View) => void; refresh: () => Promise<void> }) {
   const [query, setQuery] = useState("");
-  const [answer, setAnswer] = useState("");
-  const [submittedQuery, setSubmittedQuery] = useState("");
+  const [chatInput, setChatInput] = useState("");
+  const [messages, setMessages] = useState<ConversationMessage[]>([]);
+  const [pendingAgentSource, setPendingAgentSource] = useState("");
+  const [agentSaving, setAgentSaving] = useState(false);
   const [isStreaming, setIsStreaming] = useState(false);
   const [error, setError] = useState("");
   const [promptOpen, setPromptOpen] = useState(false);
   const reports = buildErpIntelligenceEntries(snapshot);
   const riskCount = reports.filter((report) => report.level === "risk").length;
+  const pendingDecisions = snapshot.aiDecisions.filter((decision) => decision.status === "pending").length;
   const prompts = [
     "统计最近 30 天销售订单金额按客户分布",
     "查询当前库存缺货和低库存物料",
@@ -123,22 +129,30 @@ function Intelligence({ snapshot, setView }: { snapshot: ErpSnapshot; setView: (
     "查询逾期销售订单和交付风险"
   ];
 
-  async function submit(nextQuery = query) {
+  async function submit(nextQuery = messages.length ? chatInput : query) {
     const trimmed = nextQuery.trim();
     if (!trimmed || isStreaming) {
       return;
     }
 
-    setSubmittedQuery(trimmed);
-    setAnswer("");
     setError("");
+    setQuery("");
+    setChatInput("");
+    if (looksLikeAgentRequest(trimmed)) {
+      setPendingAgentSource(trimmed);
+    }
     setIsStreaming(true);
+    const userMessage: ConversationMessage = { id: `user-${Date.now()}`, role: "user", content: trimmed };
+    const assistantMessage: ConversationMessage = { id: `assistant-${Date.now()}`, role: "assistant", content: "" };
+    const history = messages.map((message) => ({ role: message.role, content: message.content }));
+    const assistantId = assistantMessage.id;
+    setMessages((current) => [...current, userMessage, assistantMessage]);
 
     try {
       const response = await fetch("/api/erp/intelligence/query", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ query: trimmed })
+        body: JSON.stringify({ query: trimmed, history })
       });
 
       if (!response.ok || !response.body) {
@@ -153,7 +167,8 @@ function Intelligence({ snapshot, setView }: { snapshot: ErpSnapshot; setView: (
         if (done) {
           break;
         }
-        setAnswer((current) => current + decoder.decode(value, { stream: true }));
+        const chunk = decoder.decode(value, { stream: true });
+        setMessages((current) => current.map((message) => (message.id === assistantId ? { ...message, content: message.content + chunk } : message)));
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : "报表生成失败");
@@ -169,7 +184,35 @@ function Intelligence({ snapshot, setView }: { snapshot: ErpSnapshot; setView: (
     }
   }
 
-  const hasConversation = Boolean(submittedQuery || answer || isStreaming || error);
+  function handleChatKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      submit(chatInput);
+    }
+  }
+
+  async function saveAgent() {
+    if (!pendingAgentSource || agentSaving) return;
+    setAgentSaving(true);
+    try {
+      const response = await fetch("/api/erp/agents", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sourceText: pendingAgentSource })
+      });
+      if (!response.ok) {
+        throw new Error("智能体保存失败");
+      }
+      setPendingAgentSource("");
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "智能体保存失败");
+    } finally {
+      setAgentSaving(false);
+    }
+  }
+
+  const hasConversation = Boolean(messages.length || isStreaming || error);
 
   return (
     <div className="view-stack">
@@ -192,107 +235,301 @@ function Intelligence({ snapshot, setView }: { snapshot: ErpSnapshot; setView: (
             <span>风险项</span>
             <strong>{riskCount}</strong>
           </article>
+          <article className={pendingDecisions ? "risk" : ""}>
+            <span>待决策</span>
+            <strong>{pendingDecisions}</strong>
+          </article>
         </div>
       </div>
 
-      <section className="intelligence-console">
-        <div className="query-box">
-          <textarea
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="输入要生成的 ERP 报表或查询，例如：查询当前库存缺货和低库存物料"
-            rows={3}
-          />
-          <div className="query-actions">
-            <div className="query-helper">
-              <details className="prompt-dropdown" open={promptOpen} onToggle={(event) => setPromptOpen(event.currentTarget.open)}>
-                <summary>推荐查询</summary>
-                <div className="prompt-menu">
-                  {prompts.map((prompt) => (
-                    <span
-                      key={prompt}
-                      role="menuitem"
-                      tabIndex={0}
-                      onClick={() => {
-                        setQuery(prompt);
-                        setPromptOpen(false);
-                        submit(prompt);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
+      {!hasConversation && (
+        <section className="intelligence-console">
+          <div className="query-box">
+            <textarea
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="查询 ERP 数据、生成报表，或描述你想创建的智能体"
+              rows={3}
+            />
+            <div className="query-actions">
+              <div className="query-helper">
+                <details className="prompt-dropdown" open={promptOpen} onToggle={(event) => setPromptOpen(event.currentTarget.open)}>
+                  <summary>推荐查询</summary>
+                  <div className="prompt-menu">
+                    {prompts.map((prompt) => (
+                      <span
+                        key={prompt}
+                        role="menuitem"
+                        tabIndex={0}
+                        onClick={() => {
                           setQuery(prompt);
                           setPromptOpen(false);
                           submit(prompt);
-                        }
-                      }}
-                    >
-                      {prompt}
-                    </span>
-                  ))}
-                </div>
-              </details>
-              <span>Enter 生成，Shift + Enter 换行</span>
-            </div>
-            <div>
-              {hasConversation && (
-                <button
-                  onClick={() => {
-                    setSubmittedQuery("");
-                    setAnswer("");
-                    setError("");
-                  }}
-                >
-                  返回入口
-                </button>
-              )}
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter" || event.key === " ") {
+                            event.preventDefault();
+                            setQuery(prompt);
+                            setPromptOpen(false);
+                            submit(prompt);
+                          }
+                        }}
+                      >
+                        {prompt}
+                      </span>
+                    ))}
+                  </div>
+                </details>
+                <span>Enter 发送，Shift + Enter 换行</span>
+              </div>
               <button disabled={isStreaming || !query.trim()} onClick={() => submit()}>
-                {isStreaming ? "生成中" : "生成报表"}
+                发送
               </button>
             </div>
           </div>
-        </div>
-      </section>
+        </section>
+      )}
+
+      {!hasConversation && <AiDecisionPanel decisions={snapshot.aiDecisions} refresh={refresh} setView={setView} />}
 
       {hasConversation ? (
-        <section className="stream-panel">
-          <div className="user-query">
-            <span>查询</span>
-            <strong>{submittedQuery}</strong>
+        <section className="chat-panel">
+          <div className="chat-head">
+            <div>
+              <span>ERP AI 对话</span>
+              <strong>智能分析与智能体创建</strong>
+            </div>
+            <button
+              onClick={() => {
+                setMessages([]);
+                setChatInput("");
+                setPendingAgentSource("");
+                setError("");
+              }}
+            >
+              返回入口
+            </button>
           </div>
-          <div className="stream-output">
-            {answer ? <RenderedReport content={answer} streaming={isStreaming} /> : null}
-            {isStreaming ? <span className="typing-caret">正在生成...</span> : null}
+          <div className="chat-thread">
+            {messages.map((message) => (
+              <article className={`chat-message ${message.role}`} key={message.id}>
+                <span>{message.role === "user" ? "你" : "AI"}</span>
+                <div>
+                  {message.role === "assistant" ? (
+                    message.content ? <RenderedReport content={message.content} streaming={isStreaming && message.id === messages[messages.length - 1]?.id} /> : <span className="typing-caret">正在思考...</span>
+                  ) : (
+                    <p>{message.content}</p>
+                  )}
+                </div>
+              </article>
+            ))}
             {error ? <div className="stream-error">{error}</div> : null}
+          </div>
+          <div className="chat-composer">
+            <textarea value={chatInput} onChange={(event) => setChatInput(event.target.value)} onKeyDown={handleChatKeyDown} placeholder="继续回答或补充要求" rows={2} />
+            {pendingAgentSource && !isStreaming ? (
+              <button disabled={agentSaving} onClick={saveAgent}>
+                {agentSaving ? "保存中" : "加入智能体列表"}
+              </button>
+            ) : null}
+            <button disabled={isStreaming || !chatInput.trim()} onClick={() => submit(chatInput)}>
+              {isStreaming ? "生成中" : "发送"}
+            </button>
           </div>
         </section>
       ) : (
-        <div className="report-grid">
-          {reports.map((report) => (
-            <article className={`report-card ${report.level}`} key={report.id}>
-              <div className="report-card-head">
-                <div>
-                  <span>{report.category}</span>
-                  <h3>{report.title}</h3>
+        <>
+          <AiAgentPanel agents={snapshot.aiAgents} refresh={refresh} />
+          <div className="report-grid">
+            {reports.map((report) => (
+              <article className={`report-card ${report.level}`} key={report.id}>
+                <div className="report-card-head">
+                  <div>
+                    <span>{report.category}</span>
+                    <h3>{report.title}</h3>
+                  </div>
+                  <strong>{report.score}</strong>
                 </div>
-                <strong>{report.score}</strong>
+                <p>{report.summary}</p>
+                <div className="report-facts">
+                  {report.facts.map((fact) => (
+                    <span key={fact}>{fact}</span>
+                  ))}
+                </div>
+                <div className="report-footer">
+                  <span>数据支持：完整</span>
+                  <button onClick={() => setView(report.targetView)}>查看数据</button>
+                </div>
+              </article>
+            ))}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
+function AiAgentPanel({ agents, refresh }: { agents: ErpAiAgent[]; refresh: () => Promise<void> }) {
+  const [busy, setBusy] = useState<number | null>(null);
+
+  async function act(agent: ErpAiAgent, action: "start" | "pause" | "run") {
+    setBusy(agent.id);
+    try {
+      const response = await fetch(`/api/erp/agents/${agent.id}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action })
+      });
+      if (!response.ok) throw new Error("智能体操作失败");
+      await refresh();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <section className="panel ai-agent-panel">
+      <PanelTitle title="智能体列表" />
+      <div className="agent-grid">
+        {agents.map((agent) => {
+          const scope = safeJson(agent.scope_json) as { item_type_label?: string };
+          const strategy = safeJson(agent.strategy_json) as { shortage_within_days?: number; supplier_rating?: string; max_order_amount?: number };
+          const parsedSteps = safeJson(agent.steps_json);
+          const steps = Array.isArray(parsedSteps) ? parsedSteps as Array<{ name?: string; type?: string }> : [];
+          return (
+            <article className={`agent-card ${agent.status}`} key={agent.id}>
+              <div className="agent-card-head">
+                <div>
+                  <span>{agent.agent_no}</span>
+                  <h3>{agent.name}</h3>
+                </div>
+                <strong>{agentStatusLabel(agent.status)}</strong>
               </div>
-              <p>{report.summary}</p>
-              <div className="report-facts">
-                {report.facts.map((fact) => (
-                  <span key={fact}>{fact}</span>
+              <div className="agent-meta">
+                <span>触发 <b>{agent.trigger_type}</b></span>
+                <span>范围 <b>{scope.item_type_label ?? "ERP"}</b></span>
+                <span>金额 <b>{strategy.max_order_amount ? money(strategy.max_order_amount) : "-"}</b></span>
+                <span>供应商 <b>{strategy.supplier_rating ? `${strategy.supplier_rating} 级` : "-"}</b></span>
+              </div>
+              <div className="agent-steps">
+                {steps.slice(0, 4).map((step, index) => (
+                  <span key={`${agent.id}-${index}`}>{step.name ?? step.type}</span>
                 ))}
               </div>
-              <div className="report-footer">
-                <span>数据支持：完整</span>
-                <button onClick={() => setView(report.targetView)}>查看数据</button>
+              <p>{agent.last_result ?? "尚未运行"}</p>
+              <div className="agent-actions">
+                <button disabled={busy === agent.id} onClick={() => act(agent, agent.status === "running" ? "pause" : "start")}>
+                  {agent.status === "running" ? "停用" : "启动"}
+                </button>
+                <button disabled={busy === agent.id || agent.status !== "running"} onClick={() => act(agent, "run")}>
+                  立即运行
+                </button>
               </div>
+            </article>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function AiDecisionPanel({
+  decisions,
+  refresh,
+  setView
+}: {
+  decisions: ErpAiDecision[];
+  refresh: () => Promise<void>;
+  setView: (view: View) => void;
+}) {
+  const [busy, setBusy] = useState<number | null>(null);
+  const visible = decisions.filter((decision) => decision.status === "pending" || decision.status === "failed" || decision.status === "executed" || decision.status === "rejected").slice(0, 6);
+  const pending = visible.filter((decision) => decision.status === "pending").length;
+
+  async function decide(decision: ErpAiDecision, action: "approve" | "reject" | "retry") {
+    setBusy(decision.id);
+    try {
+      const response = await fetch(`/api/erp/ai-decisions/${decision.id}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action })
+      });
+      if (!response.ok) {
+        throw new Error("决策处理失败");
+      }
+      await refresh();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <section className="panel ai-decision-panel">
+      <PanelTitle title="AI 辅助决策" action="采购订单" onAction={() => setView("purchase")} />
+      <div className="decision-headline">
+        <div>
+          <span>事件驱动</span>
+          <strong>{pending ? `${pending} 条待批准` : "当前无待批准建议"}</strong>
+        </div>
+        <p>系统根据库存、MRP、在途采购、销售需求、供应商等级、交期和应付风险构造上下文，由模型生成可审核的采购决策。</p>
+      </div>
+
+      {visible.length ? (
+        <div className="ai-decision-grid">
+          {visible.map((decision) => (
+            <article className={`ai-decision-card ${decision.status}`} key={decision.id}>
+              <div className="ai-decision-card-head">
+                <div>
+                  <span>{decision.decision_no}</span>
+                  <h3>{decision.title}</h3>
+                </div>
+                <strong>{Math.round(decision.confidence * 100)}%</strong>
+              </div>
+              <p>{decision.summary}</p>
+              <div className="decision-meta">
+                <span>供应商 <b>{decision.supplier_name ?? "-"}</b></span>
+                <span>金额 <b>{money(decision.estimated_amount)}</b></span>
+                <span>状态 <b>{aiDecisionStatusLabel(decision.status)}</b></span>
+              </div>
+              <div className="decision-lines">
+                {decision.lines.slice(0, 3).map((line) => (
+                  <div key={`${decision.id}-${line.item_id}`}>
+                    <span>{line.item_code}</span>
+                    <strong>{line.qty.toFixed(1)} {line.unit}</strong>
+                    <em>{money(line.amount)}</em>
+                  </div>
+                ))}
+              </div>
+              <div className="decision-reason">
+                <span>依据</span>
+                <p>{decision.reason}</p>
+              </div>
+              <div className="decision-risk">
+                <span>风险</span>
+                <p>{decision.risk}</p>
+              </div>
+              {decision.status === "pending" ? (
+                <div className="decision-actions">
+                  <button disabled={busy === decision.id} onClick={() => decide(decision, "reject")}>驳回</button>
+                  <button disabled={busy === decision.id} onClick={() => decide(decision, "approve")}>批准生成草案</button>
+                </div>
+              ) : decision.status === "failed" ? (
+                <div className="decision-actions">
+                  <button disabled={busy === decision.id} onClick={() => decide(decision, "retry")}>重新评估</button>
+                </div>
+              ) : (
+                <div className="decision-actions muted">
+                  <span>{aiDecisionStatusLabel(decision.status)}</span>
+                </div>
+              )}
             </article>
           ))}
         </div>
+      ) : (
+        <div className="empty table-empty">当前没有 AI 辅助决策建议。库存、MRP 或在途采购变化后，系统会自动生成待审批建议。</div>
       )}
-    </div>
+    </section>
   );
 }
 
@@ -1208,6 +1445,26 @@ function movementLabel(type: string) {
 
 function invoiceStatusLabel(status: string) {
   return { open: "未结", partial: "部分", paid: "已结", overdue: "逾期" }[status] ?? status;
+}
+
+function aiDecisionStatusLabel(status: string) {
+  return { pending: "待批准", executed: "已生成草案", rejected: "已驳回", skipped: "已跳过", failed: "失败" }[status] ?? status;
+}
+
+function agentStatusLabel(status: string) {
+  return { running: "运行中", paused: "已停用", error: "异常" }[status] ?? status;
+}
+
+function safeJson(value: string) {
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return {};
+  }
+}
+
+function looksLikeAgentRequest(value: string) {
+  return /智能体|agent|自动|创建|新建|定时|周期|每天|每周|每月|触发|监控|由我审批|生成草案|当.+时|如果.+就/.test(value);
 }
 
 function stockStatusLabel(status: string) {

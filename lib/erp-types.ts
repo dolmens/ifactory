@@ -181,6 +181,63 @@ export type ErpMarginSnapshot = {
   snapshot_at: string;
 };
 
+export type ErpAiDecisionStatus = "pending" | "executed" | "rejected" | "skipped" | "failed";
+
+export type ErpAiDecisionLine = {
+  item_id: number;
+  item_code: string;
+  item_name: string;
+  qty: number;
+  unit: string;
+  unit_price: number;
+  amount: number;
+  shortage_qty: number;
+  reason: string;
+};
+
+export type ErpAiDecision = {
+  id: number;
+  decision_no: string;
+  decision_type: "purchase_replenishment";
+  status: ErpAiDecisionStatus;
+  title: string;
+  summary: string;
+  reason: string;
+  risk: string;
+  confidence: number;
+  supplier_id: number | null;
+  supplier_name: string | null;
+  estimated_amount: number;
+  evidence_json: string;
+  proposal_json: string;
+  result_json: string | null;
+  fingerprint: string;
+  created_at: string;
+  decided_at: string | null;
+  lines: ErpAiDecisionLine[];
+};
+
+export type ErpAiAgentStatus = "running" | "paused" | "error";
+
+export type ErpAiAgent = {
+  id: number;
+  agent_no: string;
+  name: string;
+  module: "ERP";
+  agent_type: "workflow";
+  action_type: "create_purchase_order_draft_proposal" | "generate_report";
+  status: ErpAiAgentStatus;
+  trigger_type: string;
+  scope_json: string;
+  strategy_json: string;
+  steps_json: string;
+  created_from: string;
+  last_run_at: string | null;
+  last_result: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
 export type ErpSnapshot = {
   timestamp: string;
   overview: {
@@ -209,6 +266,8 @@ export type ErpSnapshot = {
   arInvoices: ErpArInvoice[];
   apInvoices: ErpApInvoice[];
   margins: ErpMarginSnapshot[];
+  aiAgents: ErpAiAgent[];
+  aiDecisions: ErpAiDecision[];
   charts: {
     salesTrend: Array<{ day: string; amount: number }>;
     purchaseTrend: Array<{ day: string; amount: number }>;

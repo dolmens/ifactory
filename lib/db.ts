@@ -5,6 +5,7 @@ import type { Alarm, ControlAction, ControlRule, Device, Snapshot, Tag } from ".
 import { getInjectedFaults, runSimulation } from "./simulation";
 import { initializeMesSchema, seedMesIfNeeded } from "./mes-simulation";
 import { initializeErpSchema, seedErpIfNeeded } from "./erp-simulation";
+import { initializeErpAiSchema } from "./erp-ai";
 
 const dataDir = path.join(process.cwd(), "data");
 const dbPath = path.join(dataDir, "ifactory.sqlite");
@@ -23,6 +24,7 @@ export function db() {
     initializeSchema(dbInstance);
     initializeMesSchema(dbInstance);
     initializeErpSchema(dbInstance);
+    initializeErpAiSchema(dbInstance);
     seedIfNeeded(dbInstance);
     seedMesIfNeeded(dbInstance);
     seedErpIfNeeded(dbInstance);
