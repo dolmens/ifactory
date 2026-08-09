@@ -1,0 +1,188 @@
+.topbar {
+  grid-template-columns: 1fr auto auto auto;
+}
+
+.theme-toggle {
+  min-width: 70px;
+  min-height: 42px;
+  padding: 0 16px;
+  border: 1px solid rgba(36, 209, 255, 0.32);
+  background: rgba(36, 209, 255, 0.1);
+  color: var(--text);
+  text-align: center;
+}
+
+.theme-toggle strong {
+  color: var(--cyan);
+  font-size: 14px;
+}
+
+:root[data-theme="light"] {
+  --bg: #f3f6fb;
+  --panel: rgba(255, 255, 255, 0.96);
+  --panel-2: rgba(248, 251, 255, 0.94);
+  --line: rgba(71, 91, 122, 0.18);
+  --text: #1f2937;
+  --muted: #667085;
+  --cyan: #2563eb;
+  --green: #16a34a;
+  --amber: #d97706;
+  --red: #dc2626;
+  --blue: #2563eb;
+  --violet: #7c3aed;
+}
+
+:root[data-theme="light"] body {
+  background:
+    radial-gradient(circle at 14% 8%, rgba(37, 99, 235, 0.08), transparent 30%),
+    radial-gradient(circle at 88% 0%, rgba(124, 58, 237, 0.07), transparent 30%),
+    linear-gradient(135deg, #f3f6fb 0%, #ffffff 52%, #eef2f8 100%);
+}
+
+:root[data-theme="light"] .topbar {
+  border-color: rgba(71, 91, 122, 0.18);
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0.98), rgba(245, 248, 252, 0.94));
+  box-shadow: 0 12px 28px rgba(31, 41, 55, 0.08);
+}
+
+:root[data-theme="light"] .module-pill,
+:root[data-theme="light"] .theme-toggle,
+:root[data-theme="light"] .subnav button,
+:root[data-theme="light"] .panel-title button,
+:root[data-theme="light"] .device-actions button,
+:root[data-theme="light"] .mini-control button,
+:root[data-theme="light"] .rule-footer button,
+:root[data-theme="light"] .small-action,
+:root[data-theme="light"] .query-actions button,
+:root[data-theme="light"] .chat-composer button,
+:root[data-theme="light"] .decision-action-row button,
+:root[data-theme="light"] .prompt-dropdown summary {
+  border-color: rgba(37, 99, 235, 0.22);
+  background: rgba(37, 99, 235, 0.07);
+  color: #1f2937;
+}
+
+:root[data-theme="light"] .module-pill.active,
+:root[data-theme="light"] .subnav button.selected {
+  border-color: rgba(37, 99, 235, 0.48);
+  background: rgba(37, 99, 235, 0.12);
+  color: #1d4ed8;
+  box-shadow: none;
+}
+
+:root[data-theme="light"] .theme-toggle[aria-pressed="true"] {
+  border-color: rgba(124, 58, 237, 0.42);
+  background: rgba(124, 58, 237, 0.1);
+}
+
+:root[data-theme="light"] .theme-toggle strong,
+:root[data-theme="light"] .eyebrow,
+:root[data-theme="light"] .subnav-title,
+:root[data-theme="light"] .clock strong {
+  color: #2563eb;
+}
+
+:root[data-theme="light"] .subnav {
+  border-color: rgba(71, 91, 122, 0.18);
+  background: rgba(255, 255, 255, 0.78);
+  box-shadow: 0 14px 32px rgba(31, 41, 55, 0.07);
+}
+
+:root[data-theme="light"] .loading-panel,
+:root[data-theme="light"] .panel,
+:root[data-theme="light"] .metric-card,
+:root[data-theme="light"] .device-card,
+:root[data-theme="light"] .rule-card,
+:root[data-theme="light"] .report-card,
+:root[data-theme="light"] .agent-card,
+:root[data-theme="light"] .ai-decision-card,
+:root[data-theme="light"] .mes-card,
+:root[data-theme="light"] .operation-card,
+:root[data-theme="light"] .erp-card,
+:root[data-theme="light"] .intelligence-hero,
+:root[data-theme="light"] .intelligence-console,
+:root[data-theme="light"] .stream-panel,
+:root[data-theme="light"] .agent-builder,
+:root[data-theme="light"] .ai-decision-panel {
+  border-color: rgba(71, 91, 122, 0.18);
+  background: rgba(255, 255, 255, 0.96);
+  box-shadow: 0 14px 34px rgba(31, 41, 55, 0.08);
+}
+
+:root[data-theme="light"] .process-node,
+:root[data-theme="light"] .cnc-node,
+:root[data-theme="light"] .robot-node,
+:root[data-theme="light"] .furnace-node,
+:root[data-theme="light"] .tank-node,
+:root[data-theme="light"] .pump-node,
+:root[data-theme="light"] .pressure-node,
+:root[data-theme="light"] .conveyor-node,
+:root[data-theme="light"] .table-row,
+:root[data-theme="light"] .mes-flow-step,
+:root[data-theme="light"] .trace-card,
+:root[data-theme="light"] .schedule-lane,
+:root[data-theme="light"] .erp-chain-step,
+:root[data-theme="light"] .erp-risk-grid article,
+:root[data-theme="light"] .finance-line,
+:root[data-theme="light"] .decision-lines div,
+:root[data-theme="light"] .prompt-menu span,
+:root[data-theme="light"] .query-suggestions span {
+  border-color: rgba(71, 91, 122, 0.16);
+  background: rgba(248, 251, 255, 0.92);
+  box-shadow: none;
+}
+
+:root[data-theme="light"] .cnc-window,
+:root[data-theme="light"] .query-box textarea,
+:root[data-theme="light"] .chat-composer textarea,
+:root[data-theme="light"] .prompt-menu,
+:root[data-theme="light"] .stream-answer,
+:root[data-theme="light"] .user-query,
+:root[data-theme="light"] .agent-code,
+:root[data-theme="light"] .decision-detail,
+:root[data-theme="light"] .data-table {
+  border-color: rgba(71, 91, 122, 0.18);
+  background: rgba(255, 255, 255, 0.95);
+  color: #1f2937;
+}
+
+:root[data-theme="light"] .process-arrow {
+  background: rgba(37, 99, 235, 0.16);
+}
+
+:root[data-theme="light"] .process-arrow::after {
+  background: repeating-linear-gradient(90deg, transparent 0 18px, rgba(37, 99, 235, 0.88) 18px 30px);
+}
+
+:root[data-theme="light"] .metric-card::after {
+  opacity: 0.12;
+}
+
+:root[data-theme="light"] .intelligence-kpis article,
+:root[data-theme="light"] .quick-action,
+:root[data-theme="light"] .action-item,
+:root[data-theme="light"] .alarm-item,
+:root[data-theme="light"] .rule-line,
+:root[data-theme="light"] .timeline-item,
+:root[data-theme="light"] .quality-line,
+:root[data-theme="light"] .bom-lines div {
+  border-color: rgba(71, 91, 122, 0.16);
+  background: rgba(248, 251, 255, 0.92);
+}
+
+:root[data-theme="light"] .panel-title h2,
+:root[data-theme="light"] .metric-card strong,
+:root[data-theme="light"] .device-card-head strong,
+:root[data-theme="light"] .erp-risk-grid strong,
+:root[data-theme="light"] .stream-answer,
+:root[data-theme="light"] .user-query strong {
+  color: #1f2937;
+}
+
+:root[data-theme="light"] .furnace-core {
+  box-shadow: none;
+}
+
+:root[data-theme="light"] .prompt-menu {
+  box-shadow: 0 18px 42px rgba(31, 41, 55, 0.16);
+}

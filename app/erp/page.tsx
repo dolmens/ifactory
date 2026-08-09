@@ -2,6 +2,7 @@
 
 import { useEffect, useMemo, useState } from "react";
 import type { KeyboardEvent } from "react";
+import ThemeToggle from "@/app/theme-toggle";
 import type {
   ErpApInvoice,
   ErpArInvoice,
@@ -61,6 +62,7 @@ export default function ErpPage() {
           <a className="module-pill" href="/mes">MES</a>
           <a className="module-pill active" href="/erp">ERP</a>
         </nav>
+        <ThemeToggle />
         <div className="clock">
           <span>系统时间</span>
           <strong>{snapshot ? formatTime(snapshot.timestamp) : "--:--:--"}</strong>

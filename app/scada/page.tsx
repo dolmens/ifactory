@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import ThemeToggle from "@/app/theme-toggle";
 import type { Alarm, ControlRule, Device, Snapshot, Tag } from "@/lib/types";
 
 type View = "overview" | "process" | "devices" | "alarms" | "rules" | "trends" | "intelligence";
@@ -97,6 +98,7 @@ export default function ScadaPage() {
           <a className="module-pill" href="/mes">MES</a>
           <a className="module-pill" href="/erp">ERP</a>
         </nav>
+        <ThemeToggle />
         <div className="clock">
           <span>系统时间</span>
           <strong>{snapshot ? formatTime(snapshot.timestamp) : "--:--:--"}</strong>
