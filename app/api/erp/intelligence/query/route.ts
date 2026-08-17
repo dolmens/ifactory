@@ -117,21 +117,18 @@ async function streamAgentBuilder(query: string, history: ConversationTurn[], co
   ];
 
   try {
-    const response = await fetch("https://api.deepseek.com/chat/completions", {
-      method: "POST",
-      signal: AbortSignal.timeout(30_000),
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}`
-      },
-      body: JSON.stringify({ model, messages, stream: true })
-    });
-
-    if (!response.ok || !response.body) {
-      throw new Error(`DeepSeek 智能体创建响应失败：${response.status}`);
+    const payload = await callDeepSeek({
+      model,
+      messages,
+      stream: false
+    }, 90_000);
+    const content = payload.choices?.[0]?.message?.content;
+    if (!content) {
+      throw new Error("模型未返回智能体草案内容");
     }
-    await pipeDeepSeekStream(response, controller);
-  } catch {
+    await streamText(content, controller);
+  } catch (error) {
+    console.error("DeepSeek agent builder failed", error);
     controller.enqueue(encoder.encode("> 模型服务暂未返回，以下为本地受控智能体创建助手生成的结果。\n\n"));
     await streamLocalAgentBuilder(query, controller);
   }
@@ -271,10 +268,10 @@ async function pipeDeepSeekStream(response: Response, controller: ReadableStream
   }
 }
 
-async function callDeepSeek(payload: Record<string, unknown>) {
+async function callDeepSeek(payload: Record<string, unknown>, timeoutMs = 12_000) {
   const response = await fetch("https://api.deepseek.com/chat/completions", {
     method: "POST",
-    signal: AbortSignal.timeout(12_000),
+    signal: AbortSignal.timeout(timeoutMs),
     headers: {
       "Content-Type": "application/json",
       Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}`
@@ -287,6 +284,10 @@ async function callDeepSeek(payload: Record<string, unknown>) {
 
 async function streamLocalAgentBuilder(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
   const text = buildLocalAgentBuilderReply(query);
+  await streamText(text, controller);
+}
+
+async function streamText(text: string, controller: ReadableStreamDefaultController<Uint8Array>) {
   for (const chunk of text.match(/.{1,18}/gs) ?? [text]) {
     controller.enqueue(encoder.encode(chunk));
     await new Promise((resolve) => setTimeout(resolve, 25));

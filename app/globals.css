@@ -13,6 +13,21 @@
   --violet: #a78bfa;
 }
 
+html[data-theme="light"] {
+  --bg: #f5f8fb;
+  --panel: rgba(255, 255, 255, 0.96);
+  --panel-2: rgba(246, 250, 252, 0.94);
+  --line: rgba(24, 58, 84, 0.14);
+  --text: #17212b;
+  --muted: #5d6d7f;
+  --cyan: #047ca3;
+  --green: #138a54;
+  --amber: #b7791f;
+  --red: #c43d4d;
+  --blue: #2563eb;
+  --violet: #7c3aed;
+}
+
 * {
   box-sizing: border-box;
 }
@@ -21,11 +36,15 @@ html,
 body {
   min-height: 100%;
   margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: Arial, "Microsoft YaHei", sans-serif;
+}
+
+html:not([data-theme="light"]) body {
   background: radial-gradient(circle at 18% 12%, rgba(36, 209, 255, 0.13), transparent 26%),
     radial-gradient(circle at 80% 0%, rgba(74, 222, 128, 0.1), transparent 28%),
     linear-gradient(135deg, #06080d 0%, #0b111a 48%, #080b10 100%);
-  color: var(--text);
-  font-family: Arial, "Microsoft YaHei", sans-serif;
 }
 
 button,
@@ -46,6 +65,37 @@ a {
 .app-shell {
   min-height: 100vh;
   padding: 18px;
+}
+
+html[data-theme="light"] .app-shell {
+  background: linear-gradient(135deg, #f7fbff 0%, #eef6f7 48%, #f8fafc 100%);
+}
+
+html[data-theme="light"] .topbar,
+html[data-theme="light"] .subnav,
+html[data-theme="light"] .loading-panel,
+html[data-theme="light"] .panel,
+html[data-theme="light"] .metric-card,
+html[data-theme="light"] .device-card,
+html[data-theme="light"] .rule-card,
+html[data-theme="light"] .intelligence-hero,
+html[data-theme="light"] .intelligence-console,
+html[data-theme="light"] .agent-card,
+html[data-theme="light"] .ai-decision-card,
+html[data-theme="light"] .report-card,
+html[data-theme="light"] .erp-order-card,
+html[data-theme="light"] .erp-chain-step,
+html[data-theme="light"] .erp-risk-grid article {
+  background: var(--panel);
+  box-shadow: 0 16px 40px rgba(42, 71, 94, 0.08);
+}
+
+html[data-theme="light"] .topbar {
+  background: linear-gradient(90deg, #ffffff, #eef8f8);
+}
+
+html[data-theme="light"] .subnav {
+  background: rgba(241, 247, 249, 0.9);
 }
 
 .topbar {
@@ -91,6 +141,28 @@ a {
   background: rgba(36, 209, 255, 0.13);
   color: var(--text);
   box-shadow: 0 0 22px rgba(36, 209, 255, 0.18);
+}
+
+html[data-theme="light"] .module-pill,
+html[data-theme="light"] .subnav button,
+html[data-theme="light"] .panel-title button,
+html[data-theme="light"] .device-actions button,
+html[data-theme="light"] .mini-control button,
+html[data-theme="light"] .rule-footer button,
+html[data-theme="light"] .small-action,
+html[data-theme="light"] .query-actions button,
+html[data-theme="light"] .decision-actions button,
+html[data-theme="light"] .agent-actions button {
+  border-color: rgba(4, 124, 163, 0.22);
+  background: rgba(4, 124, 163, 0.08);
+  color: var(--text);
+}
+
+html[data-theme="light"] .module-pill.active,
+html[data-theme="light"] .subnav button.selected {
+  border-color: rgba(4, 124, 163, 0.42);
+  background: rgba(4, 124, 163, 0.14);
+  box-shadow: 0 0 0 2px rgba(4, 124, 163, 0.08);
 }
 
 .clock {
@@ -1274,6 +1346,37 @@ a {
 .query-actions button:disabled {
   cursor: not-allowed;
   opacity: 0.45;
+}
+
+html[data-theme="light"] .intelligence-hero,
+html[data-theme="light"] .intelligence-console,
+html[data-theme="light"] .stream-panel {
+  background: rgba(255, 255, 255, 0.96);
+}
+
+html[data-theme="light"] .intelligence-kpis article,
+html[data-theme="light"] .agent-meta span,
+html[data-theme="light"] .agent-steps span,
+html[data-theme="light"] .decision-headline,
+html[data-theme="light"] .decision-meta span,
+html[data-theme="light"] .decision-lines div,
+html[data-theme="light"] .decision-reason,
+html[data-theme="light"] .decision-risk,
+html[data-theme="light"] .prompt-dropdown summary {
+  background: rgba(241, 247, 249, 0.95);
+}
+
+html[data-theme="light"] .agent-card,
+html[data-theme="light"] .ai-decision-card {
+  background: linear-gradient(135deg, rgba(4, 124, 163, 0.08), transparent 46%), rgba(255, 255, 255, 0.96);
+}
+
+html[data-theme="light"] .ai-decision-card.failed {
+  background: linear-gradient(135deg, rgba(196, 61, 77, 0.08), transparent 42%), rgba(255, 255, 255, 0.96);
+}
+
+html[data-theme="light"] .query-box textarea {
+  background: #ffffff;
 }
 
 .prompt-dropdown {
