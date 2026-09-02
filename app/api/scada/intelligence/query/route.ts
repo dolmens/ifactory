@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { DatabaseSync } from "node:sqlite";
 import { db } from "@/lib/db";
+import { chatCompletion, chatCompletionJson, hasModelService } from "@/lib/model-client";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,6 +23,8 @@ type ChatMessage = {
 type ToolCall = NonNullable<ChatMessage["tool_calls"]>[number];
 
 const encoder = new TextEncoder();
+const MODEL_TOOL_TIMEOUT_MS = 60_000;
+const MODEL_STREAM_TIMEOUT_MS = 120_000;
 
 export async function POST(request: Request) {
   const body = (await request.json().catch(() => ({}))) as { query?: string };
@@ -34,8 +37,8 @@ export async function POST(request: Request) {
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       try {
-        if (process.env.DEEPSEEK_API_KEY) {
-          await streamDeepSeekReport(query, controller);
+        if (hasModelService("report")) {
+          await streamModelReport(query, controller);
         } else {
           await streamLocalReport(query, controller);
         }
@@ -55,8 +58,7 @@ export async function POST(request: Request) {
   });
 }
 
-async function streamDeepSeekReport(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
-  const model = process.env.DEEPSEEK_MODEL || "deepseek-v4-flash";
+async function streamModelReport(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
   const messages: ChatMessage[] = [
     {
       role: "system",
@@ -66,8 +68,7 @@ async function streamDeepSeekReport(query: string, controller: ReadableStreamDef
     { role: "user", content: query }
   ];
 
-  const first = await callDeepSeek({
-    model,
+  const first = await callModel({
     messages,
     tools: toolSchemas(),
     tool_choice: "auto",
@@ -94,23 +95,10 @@ async function streamDeepSeekReport(query: string, controller: ReadableStreamDef
     return;
   }
 
-  const response = await fetch("https://api.deepseek.com/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}`
-    },
-    body: JSON.stringify({
-      model,
-      messages,
-      stream: true
-    })
-  });
-
-  if (!response.ok || !response.body) {
-    throw new Error(`DeepSeek 流式响应失败：${response.status}`);
+  const response = await chatCompletion({ messages, stream: true }, "report", MODEL_STREAM_TIMEOUT_MS);
+  if (!response.body) {
+    throw new Error("模型未返回流式内容");
   }
-
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -147,21 +135,8 @@ async function streamDeepSeekReport(query: string, controller: ReadableStreamDef
   }
 }
 
-async function callDeepSeek(payload: Record<string, unknown>) {
-  const response = await fetch("https://api.deepseek.com/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}`
-    },
-    body: JSON.stringify(payload)
-  });
-
-  if (!response.ok) {
-    throw new Error(`DeepSeek 请求失败：${response.status}`);
-  }
-
-  return response.json();
+async function callModel(payload: Record<string, unknown>) {
+  return chatCompletionJson(payload as { messages: unknown[] }, "report", MODEL_TOOL_TIMEOUT_MS);
 }
 
 async function streamLocalReport(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
@@ -430,7 +405,7 @@ function formatAlarmStatistics(data: ReturnType<typeof getAlarmStatistics>, loca
 
   return [
     `# 最近一个月设备报警次数统计\n\n`,
-    localMode ? `> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n` : "",
+    localMode ? `> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n` : "",
     `## 统计口径\n\n- 时间范围：最近 30 天\n- 数据来源：alarms、devices\n- 分组方式：设备\n\n`,
     `## 统计结果\n\n| 设备 | 报警次数 | 严重/紧急 | 最近报警时间 |\n| --- | ---: | ---: | --- |\n`,
     rows.length
@@ -452,7 +427,7 @@ function formatControlSummary(data: ReturnType<typeof getControlActionSummary>, 
   const rows = data.rows as Array<{ source: string; action_type: string; device_name: string; action_count: number; last_action_at: string }>;
   return [
     `# 最近一个月控制动作统计\n\n`,
-    localMode ? `> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n` : "",
+    localMode ? `> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n` : "",
     `| 来源 | 动作 | 设备 | 次数 | 最近时间 |\n| --- | --- | --- | ---: | --- |\n`,
     rows.length
       ? rows.map((row) => `| ${sourceLabel(row.source)} | ${row.action_type} | ${row.device_name} | ${row.action_count} | ${formatDateTime(row.last_action_at)} |\n`).join("")
@@ -473,7 +448,7 @@ function formatDeviceStatus(data: ReturnType<typeof getDeviceStatus>, localMode:
   const stopped = rows.filter((row) => row.actual_state !== "running");
   return [
     `# 当前设备运行状态简报\n\n`,
-    localMode ? `> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n` : "",
+    localMode ? `> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n` : "",
     `## 总览\n\n- 设备总数：${rows.length}\n- 非运行设备：${stopped.length}\n- 手动模式设备：${rows.filter((row) => row.mode === "manual").length}\n\n`,
     `## 非运行设备\n\n| 设备 | 区域 | 状态 | 模式 | 健康度 |\n| --- | --- | --- | --- | ---: |\n`,
     stopped.length

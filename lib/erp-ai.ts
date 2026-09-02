@@ -1,4 +1,5 @@
 import { DatabaseSync } from "node:sqlite";
+import { chatCompletionJson, hasModelService } from "./model-client";
 import type { ErpAiAgent, ErpAiDecision, ErpAiDecisionLine } from "./erp-types";
 
 type SupplierContext = {
@@ -151,7 +152,7 @@ export async function evaluatePurchaseAiDecision(database: DatabaseSync, options
   markFingerprintAttempt(database, fingerprint);
   let proposal: PurchaseDecisionProposal;
   try {
-    proposal = process.env.DEEPSEEK_API_KEY
+    proposal = hasModelService("decision")
       ? await askModelForPurchaseDecision(context)
       : buildLocalFallbackProposal(context);
   } catch (error) {
@@ -485,50 +486,35 @@ function salesDrivers(database: DatabaseSync, componentItemId: number) {
 }
 
 async function askModelForPurchaseDecision(context: ReturnType<typeof buildPurchaseDecisionContext>): Promise<PurchaseDecisionProposal> {
-  const model = process.env.DEEPSEEK_MODEL || "deepseek-v4-pro";
-  const response = await fetch("https://api.deepseek.com/chat/completions", {
-    method: "POST",
-    signal: AbortSignal.timeout(30_000),
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}`
-    },
-    body: JSON.stringify({
-      model,
-      stream: false,
-      messages: [
-        {
-          role: "system",
-          content:
-            "你是制造企业 ERP 采购决策 AI。你要基于输入的结构化 ERP 数据选择是否生成采购订单草案，并挑选供应商。只能使用输入中的 item_id 和 supplier_id，不要编造 ID。考虑 MRP 缺口、库存、安全库存、在途采购、销售需求、供应商评级、交期、逾期采购和应付压力。输出严格 JSON，不要 Markdown，不要解释 JSON 以外的文字。"
-        },
-        {
-          role: "user",
-          content: JSON.stringify({
-            instruction:
-              "从候选物料中选择需要立即采购的项目，挑选一个最合适供应商，生成可人工审批的采购订单草案。采购订单草案只能对应一个供应商，因此 lines 只能包含该 supplier_id 在 supplier_candidates 中可供应的物料；若多个供应商都值得采购，本轮只选择最高优先级供应商及其可供应物料。若不应采购，action 返回 skip。",
-            output_schema: {
-              action: "create_purchase_draft 或 skip",
-              confidence: "0 到 1",
-              title: "短标题",
-              summary: "一句话摘要",
-              reason: "决策依据",
-              risk: "不执行或执行该建议的风险",
-              supplier_id: "必须来自 supplier_candidates",
-              expected_date: "ISO 日期",
-              lines: [{ item_id: "必须来自 candidates", qty: "建议采购数量", unit_price: "建议单价，可省略", reason: "该行依据" }]
-            },
-            context
-          })
-        }
-      ]
-    })
-  });
-
-  if (!response.ok) {
-    throw new Error(`DeepSeek 决策请求失败：${response.status}`);
-  }
-  const payload = await response.json() as { choices?: Array<{ message?: { content?: string } }> };
+  const payload = await chatCompletionJson({
+    stream: false,
+    messages: [
+      {
+        role: "system",
+        content:
+          "你是制造企业 ERP 采购决策 AI。你要基于输入的结构化 ERP 数据选择是否生成采购订单草案，并挑选供应商。只能使用输入中的 item_id 和 supplier_id，不要编造 ID。考虑 MRP 缺口、库存、安全库存、在途采购、销售需求、供应商评级、交期、逾期采购和应付压力。输出严格 JSON，不要 Markdown，不要解释 JSON 以外的文字。"
+      },
+      {
+        role: "user",
+        content: JSON.stringify({
+          instruction:
+            "从候选物料中选择需要立即采购的项目，挑选一个最合适供应商，生成可人工审批的采购订单草案。采购订单草案只能对应一个供应商，因此 lines 只能包含该 supplier_id 在 supplier_candidates 中可供应的物料；若多个供应商都值得采购，本轮只选择最高优先级供应商及其可供应物料。若不应采购，action 返回 skip。",
+          output_schema: {
+            action: "create_purchase_draft 或 skip",
+            confidence: "0 到 1",
+            title: "短标题",
+            summary: "一句话摘要",
+            reason: "决策依据",
+            risk: "不执行或执行该建议的风险",
+            supplier_id: "必须来自 supplier_candidates",
+            expected_date: "ISO 日期",
+            lines: [{ item_id: "必须来自 candidates", qty: "建议采购数量", unit_price: "建议单价，可省略", reason: "该行依据" }]
+          },
+          context
+        })
+      }
+    ]
+  }, "decision", 30_000) as { choices?: Array<{ message?: { content?: string } }> };
   const content = payload.choices?.[0]?.message?.content;
   if (!content) {
     throw new Error("模型未返回决策内容");

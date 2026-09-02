@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { DatabaseSync } from "node:sqlite";
 import { db } from "@/lib/db";
 import { getMesSnapshot } from "@/lib/mes-simulation";
+import { chatCompletion, chatCompletionJson, hasModelService } from "@/lib/model-client";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -23,6 +24,8 @@ type ChatMessage = {
 type ToolCall = NonNullable<ChatMessage["tool_calls"]>[number];
 
 const encoder = new TextEncoder();
+const MODEL_TOOL_TIMEOUT_MS = 60_000;
+const MODEL_STREAM_TIMEOUT_MS = 120_000;
 
 export async function POST(request: Request) {
   const body = (await request.json().catch(() => ({}))) as { query?: string };
@@ -35,8 +38,8 @@ export async function POST(request: Request) {
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
       try {
-        if (process.env.DEEPSEEK_API_KEY) {
-          await streamDeepSeekReport(query, controller);
+        if (hasModelService("report")) {
+          await streamModelReport(query, controller);
         } else {
           await streamLocalReport(query, controller);
         }
@@ -56,8 +59,7 @@ export async function POST(request: Request) {
   });
 }
 
-async function streamDeepSeekReport(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
-  const model = process.env.DEEPSEEK_MODEL || "deepseek-v4-flash";
+async function streamModelReport(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
   const messages: ChatMessage[] = [
     {
       role: "system",
@@ -67,8 +69,7 @@ async function streamDeepSeekReport(query: string, controller: ReadableStreamDef
     { role: "user", content: query }
   ];
 
-  const first = await callDeepSeek({
-    model,
+  const first = await callModel({
     messages,
     tools: toolSchemas(),
     tool_choice: "auto",
@@ -95,23 +96,10 @@ async function streamDeepSeekReport(query: string, controller: ReadableStreamDef
     return;
   }
 
-  const response = await fetch("https://api.deepseek.com/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}`
-    },
-    body: JSON.stringify({
-      model,
-      messages,
-      stream: true
-    })
-  });
-
-  if (!response.ok || !response.body) {
-    throw new Error(`DeepSeek 流式响应失败：${response.status}`);
+  const response = await chatCompletion({ messages, stream: true }, "report", MODEL_STREAM_TIMEOUT_MS);
+  if (!response.body) {
+    throw new Error("模型未返回流式内容");
   }
-
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -148,21 +136,8 @@ async function streamDeepSeekReport(query: string, controller: ReadableStreamDef
   }
 }
 
-async function callDeepSeek(payload: Record<string, unknown>) {
-  const response = await fetch("https://api.deepseek.com/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}`
-    },
-    body: JSON.stringify(payload)
-  });
-
-  if (!response.ok) {
-    throw new Error(`DeepSeek 请求失败：${response.status}`);
-  }
-
-  return response.json();
+async function callModel(payload: Record<string, unknown>) {
+  return chatCompletionJson(payload as { messages: unknown[] }, "report", MODEL_TOOL_TIMEOUT_MS);
 }
 
 async function streamLocalReport(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
@@ -592,7 +567,7 @@ function formatTaskProgress(data: ReturnType<typeof getTaskProgress>, localMode:
   const rows = data.rows as Array<{ task_no: string; product_name: string; status: string; planned_qty: number; completed_qty: number; progress_percent: number | null; yield_rate: number | null }>;
   return [
     `# 生产任务进度简报\n\n`,
-    localMode ? `> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n` : "",
+    localMode ? `> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n` : "",
     `## 统计口径\n\n- 时间范围：最近 30 天\n- 数据来源：mes_production_tasks、mes_products\n\n`,
     `| 任务 | 零件 | 状态 | 计划数量 | 完成数量 | 进度 | 良率 |\n| --- | --- | --- | ---: | ---: | ---: | ---: |\n`,
     rows.length
@@ -606,7 +581,7 @@ function formatProductionSummary(data: ReturnType<typeof getProductionReportSumm
   const rows = data.rows as Array<{ label: string; reported_qty: number; good_qty: number; bad_qty: number; yield_rate: number | null; last_report_at: string }>;
   return [
     `# 生产报工统计\n\n`,
-    localMode ? `> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n` : "",
+    localMode ? `> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n` : "",
     `| 分组 | 报工数量 | 良品 | 不良 | 良率 | 最近报工 |\n| --- | ---: | ---: | ---: | ---: | --- |\n`,
     rows.length
       ? rows.map((row) => `| ${row.label} | ${row.reported_qty} | ${row.good_qty} | ${row.bad_qty} | ${row.yield_rate ?? 100}% | ${formatDateTime(row.last_report_at)} |\n`).join("")
@@ -619,7 +594,7 @@ function formatQualitySummary(data: ReturnType<typeof getQualitySummary>, localM
   const rows = data.rows as Array<{ label: string; inspection_count: number; sample_qty: number; fail_qty: number; defect_qty: number; sample_pass_rate: number | null; last_inspected_at: string }>;
   return [
     `# 质量检验与缺陷统计\n\n`,
-    localMode ? `> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n` : "",
+    localMode ? `> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n` : "",
     `| 分组 | 检验次数 | 抽检数量 | 不合格样本 | 缺陷数量 | 抽检合格率 | 最近检验 |\n| --- | ---: | ---: | ---: | ---: | ---: | --- |\n`,
     rows.length
       ? rows.map((row) => `| ${row.label} | ${row.inspection_count} | ${row.sample_qty} | ${row.fail_qty} | ${row.defect_qty} | ${row.sample_pass_rate ?? 100}% | ${formatDateTime(row.last_inspected_at)} |\n`).join("")
@@ -632,7 +607,7 @@ function formatScheduleSummary(data: ReturnType<typeof getScheduleSummary>, loca
   const rows = data.rows as Array<{ label: string; schedule_count: number; running_count: number; risk_count: number; avg_progress: number | null; first_start_at: string; last_end_at: string }>;
   return [
     `# 排产看板统计\n\n`,
-    localMode ? `> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n` : "",
+    localMode ? `> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n` : "",
     `| 分组 | 排产项 | 运行中 | 风险项 | 平均进度 | 时间范围 |\n| --- | ---: | ---: | ---: | ---: | --- |\n`,
     rows.length
       ? rows.map((row) => `| ${row.label} | ${row.schedule_count} | ${row.running_count} | ${row.risk_count} | ${row.avg_progress ?? 0}% | ${formatDateTime(row.first_start_at)} - ${formatDateTime(row.last_end_at)} |\n`).join("")
@@ -645,7 +620,7 @@ function formatTraceability(data: ReturnType<typeof getTraceabilityDetails>, loc
   const rows = data.rows as Array<{ lot_no: string; work_order_no: string; product_name: string; op_no: string; operation_name: string; equipment_label: string; operator_name: string | null; good_qty: number; bad_qty: number; quality_result: string }>;
   return [
     `# 批次追溯查询\n\n`,
-    localMode ? `> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n` : "",
+    localMode ? `> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n` : "",
     `| 批次 | 工单 | 零件 | 工序 | 设备/工位 | 操作员 | 良品/不良 | 质量结果 |\n| --- | --- | --- | --- | --- | --- | ---: | --- |\n`,
     rows.length
       ? rows.map((row) => `| ${row.lot_no} | ${row.work_order_no} | ${row.product_name} | ${row.op_no} ${row.operation_name} | ${row.equipment_label} | ${row.operator_name ?? "-"} | ${row.good_qty}/${row.bad_qty} | ${qualityResultLabel(row.quality_result)} |\n`).join("")
@@ -658,7 +633,7 @@ function formatExecutionEvents(data: ReturnType<typeof getExecutionEvents>, loca
   const rows = data.rows as Array<{ event_no: string; work_order_no: string; operation_name: string; event_type: string; severity: string; status: string; message: string; occurred_at: string }>;
   return [
     `# 现场异常事件\n\n`,
-    localMode ? `> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n` : "",
+    localMode ? `> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n` : "",
     `| 事件 | 工单 | 工序 | 类型 | 等级 | 状态 | 时间 |\n| --- | --- | --- | --- | --- | --- | --- |\n`,
     rows.length
       ? rows.map((row) => `| ${row.event_no} | ${row.work_order_no} | ${row.operation_name} | ${eventTypeLabel(row.event_type)} | ${severityLabel(row.severity)} | ${row.status === "open" ? "打开" : "关闭"} | ${formatDateTime(row.occurred_at)} |\n`).join("")

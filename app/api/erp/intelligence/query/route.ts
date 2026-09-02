@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { DatabaseSync } from "node:sqlite";
 import { db } from "@/lib/db";
 import { getErpSnapshot } from "@/lib/erp-simulation";
+import { chatCompletion, chatCompletionJson, hasModelService } from "@/lib/model-client";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -22,6 +23,8 @@ type ConversationTurn = { role?: "user" | "assistant"; content?: string };
 type IntelligenceIntent = "report_query" | "agent_create";
 
 const encoder = new TextEncoder();
+const MODEL_TOOL_TIMEOUT_MS = 60_000;
+const MODEL_STREAM_TIMEOUT_MS = 120_000;
 
 export async function POST(request: Request) {
   const body = (await request.json().catch(() => ({}))) as { query?: string; history?: ConversationTurn[] };
@@ -38,8 +41,8 @@ export async function POST(request: Request) {
         const intent = await detectIntent(query, history);
         if (intent === "agent_create") {
           await streamAgentBuilder(query, history, controller);
-        } else if (process.env.DEEPSEEK_API_KEY) {
-          await streamDeepSeekReport(query, controller);
+        } else if (hasModelService("report")) {
+          await streamModelReport(query, controller);
         } else {
           await streamLocalReport(query, controller);
         }
@@ -64,14 +67,12 @@ async function detectIntent(query: string, history: ConversationTurn[]): Promise
   if (looksLikeAgentRequest(combined)) {
     return "agent_create";
   }
-  if (!process.env.DEEPSEEK_API_KEY || looksLikeReportRequest(query)) {
+  if (!hasModelService("agent") || looksLikeReportRequest(query)) {
     return "report_query";
   }
 
   try {
-    const model = process.env.DEEPSEEK_MODEL || "deepseek-v4-pro";
-    const payload = await callDeepSeek({
-      model,
+    const payload = await chatCompletionJson({
       stream: false,
       messages: [
         {
@@ -88,7 +89,7 @@ async function detectIntent(query: string, history: ConversationTurn[]): Promise
           })
         }
       ]
-    });
+    }, "agent");
     const content = payload.choices?.[0]?.message?.content;
     const parsed = parseJsonObject(content ?? "") as { intent?: IntelligenceIntent; confidence?: number };
     return parsed.intent === "agent_create" && Number(parsed.confidence ?? 0) >= 0.55 ? "agent_create" : "report_query";
@@ -98,12 +99,11 @@ async function detectIntent(query: string, history: ConversationTurn[]): Promise
 }
 
 async function streamAgentBuilder(query: string, history: ConversationTurn[], controller: ReadableStreamDefaultController<Uint8Array>) {
-  if (!process.env.DEEPSEEK_API_KEY) {
+  if (!hasModelService("agent")) {
     await streamLocalAgentBuilder(query, controller);
     return;
   }
 
-  const model = process.env.DEEPSEEK_MODEL || "deepseek-v4-pro";
   const messages: ChatMessage[] = [
     {
       role: "system",
@@ -117,8 +117,7 @@ async function streamAgentBuilder(query: string, history: ConversationTurn[], co
   ];
 
   try {
-    const payload = await callDeepSeek({
-      model,
+    const payload = await callModel({
       messages,
       stream: false
     }, 90_000);
@@ -128,7 +127,7 @@ async function streamAgentBuilder(query: string, history: ConversationTurn[], co
     }
     await streamText(content, controller);
   } catch (error) {
-    console.error("DeepSeek agent builder failed", error);
+    console.error("model agent builder failed", error);
     controller.enqueue(encoder.encode("> 模型服务暂未返回，以下为本地受控智能体创建助手生成的结果。\n\n"));
     await streamLocalAgentBuilder(query, controller);
   }
@@ -186,8 +185,7 @@ function agentBuilderSystemPrompt() {
   ].join("\n");
 }
 
-async function streamDeepSeekReport(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
-  const model = process.env.DEEPSEEK_MODEL || "deepseek-v4-pro";
+async function streamModelReport(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
   const messages: ChatMessage[] = [
     {
       role: "system",
@@ -197,13 +195,12 @@ async function streamDeepSeekReport(query: string, controller: ReadableStreamDef
     { role: "user", content: query }
   ];
 
-  const first = await callDeepSeek({
-    model,
+  const first = await chatCompletionJson({
     messages,
     tools: toolSchemas(),
     tool_choice: "auto",
     stream: false
-  });
+  }, "report", MODEL_TOOL_TIMEOUT_MS);
 
   const assistant = first.choices?.[0]?.message as ChatMessage | undefined;
   if (!assistant) throw new Error("模型未返回有效响应");
@@ -222,23 +219,12 @@ async function streamDeepSeekReport(query: string, controller: ReadableStreamDef
     return;
   }
 
-  const response = await fetch("https://api.deepseek.com/chat/completions", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}`
-    },
-    body: JSON.stringify({ model, messages, stream: true })
-  });
+  const response = await chatCompletion({ messages, stream: true }, "report", MODEL_STREAM_TIMEOUT_MS);
 
-  if (!response.ok || !response.body) {
-    throw new Error(`DeepSeek 流式响应失败：${response.status}`);
-  }
-
-  await pipeDeepSeekStream(response, controller);
+  await pipeModelStream(response, controller);
 }
 
-async function pipeDeepSeekStream(response: Response, controller: ReadableStreamDefaultController<Uint8Array>) {
+async function pipeModelStream(response: Response, controller: ReadableStreamDefaultController<Uint8Array>) {
   if (!response.body) {
     throw new Error("模型未返回流式内容");
   }
@@ -268,18 +254,8 @@ async function pipeDeepSeekStream(response: Response, controller: ReadableStream
   }
 }
 
-async function callDeepSeek(payload: Record<string, unknown>, timeoutMs = 12_000) {
-  const response = await fetch("https://api.deepseek.com/chat/completions", {
-    method: "POST",
-    signal: AbortSignal.timeout(timeoutMs),
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${process.env.DEEPSEEK_API_KEY}`
-    },
-    body: JSON.stringify(payload)
-  });
-  if (!response.ok) throw new Error(`DeepSeek 请求失败：${response.status}`);
-  return response.json();
+async function callModel(payload: Record<string, unknown>, timeoutMs = 12_000) {
+  return chatCompletionJson(payload as { messages: unknown[] }, "agent", timeoutMs);
 }
 
 async function streamLocalAgentBuilder(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
@@ -491,7 +467,7 @@ function formatSalesReport(data: ReturnType<typeof getSalesSummary>, localMode: 
   const rows = data.rows as Array<{ label: string; order_count: number; sales_amount: number; ordered_qty: number; shipped_qty: number; fulfillment_rate: number | null; overdue_count: number }>;
   return [
     "# 销售订单统计\n\n",
-    localMode ? "> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n" : "",
+    localMode ? "> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n" : "",
     "| 分组 | 订单数 | 销售金额 | 订购数量 | 已发数量 | 履约率 | 逾期订单 |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n",
     rows.map((row) => `| ${row.label} | ${row.order_count} | ${money(row.sales_amount)} | ${row.ordered_qty} | ${row.shipped_qty} | ${row.fulfillment_rate ?? 0}% | ${row.overdue_count} |\n`).join(""),
     "\n## 建议\n\n优先关注销售金额高且逾期订单多的客户，结合库存缺口和采购到货情况评估交付风险。\n"
@@ -502,7 +478,7 @@ function formatPurchaseReport(data: ReturnType<typeof getPurchaseSummary>, local
   const rows = data.rows as Array<{ label: string; order_count: number; purchase_amount: number; ordered_qty: number; received_qty: number; receipt_rate: number | null; overdue_count: number }>;
   return [
     "# 采购订单统计\n\n",
-    localMode ? "> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n" : "",
+    localMode ? "> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n" : "",
     "| 分组 | 订单数 | 采购金额 | 采购数量 | 到货数量 | 到货率 | 逾期订单 |\n| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n",
     rows.map((row) => `| ${row.label} | ${row.order_count} | ${money(row.purchase_amount)} | ${row.ordered_qty} | ${row.received_qty} | ${row.receipt_rate ?? 0}% | ${row.overdue_count} |\n`).join(""),
     "\n## 建议\n\n优先跟进逾期采购订单和低到货率供应商，避免关键物料缺口扩大。\n"
@@ -513,7 +489,7 @@ function formatInventoryReport(data: ReturnType<typeof getInventoryRisk>, localM
   const rows = data.rows as Array<{ item_code: string; item_name: string; stock_status: string; qty_on_hand: number; qty_reserved: number; qty_available: number; safety_stock: number; reorder_point: number }>;
   return [
     "# 库存风险分析\n\n",
-    localMode ? "> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n" : "",
+    localMode ? "> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n" : "",
     "| 物料 | 状态 | 现有 | 预留 | 可用 | 安全库存 | 再订货点 |\n| --- | --- | ---: | ---: | ---: | ---: | ---: |\n",
     rows.map((row) => `| ${row.item_code} ${row.item_name} | ${stockLabel(row.stock_status)} | ${row.qty_on_hand} | ${row.qty_reserved} | ${row.qty_available} | ${row.safety_stock} | ${row.reorder_point} |\n`).join(""),
     "\n## 建议\n\n缺货和低库存物料应结合最近 MRP 建议生成采购计划；积压物料应复核需求预测和安全库存参数。\n"
@@ -533,7 +509,7 @@ function formatApReport(data: ReturnType<typeof getApAging>, localMode: boolean)
 function formatAging(title: string, label: string, rows: Array<[string, number, number, number, string]>, localMode: boolean) {
   return [
     `# ${title}\n\n`,
-    localMode ? "> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n" : "",
+    localMode ? "> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n" : "",
     `| ${label} | 发票数 | 余额 | 逾期金额 | 最近到期 |\n| --- | ---: | ---: | ---: | --- |\n`,
     rows.map((row) => `| ${row[0]} | ${row[1]} | ${money(row[2])} | ${money(row[3])} | ${formatDateTime(row[4])} |\n`).join(""),
     "\n## 建议\n\n对逾期金额高的对象建立跟进优先级，必要时调整信用政策、付款节奏或采购节奏。\n"
@@ -544,7 +520,7 @@ function formatMarginReport(data: ReturnType<typeof getMarginSummary>, localMode
   const rows = data.rows as Array<{ product_name: string; revenue: number; standard_cost: number; gross_margin: number; gross_margin_rate: number; order_count: number }>;
   return [
     "# 产品毛利分析\n\n",
-    localMode ? "> 当前未配置 DeepSeek API Key，以下为本地受控查询生成的报表。\n\n" : "",
+    localMode ? "> 当前未配置模型服务 API Key，以下为本地受控查询生成的报表。\n\n" : "",
     "| 产品 | 订单数 | 收入 | 标准成本 | 毛利 | 毛利率 |\n| --- | ---: | ---: | ---: | ---: | ---: |\n",
     rows.map((row) => `| ${row.product_name} | ${row.order_count} | ${money(row.revenue)} | ${money(row.standard_cost)} | ${money(row.gross_margin)} | ${row.gross_margin_rate}% |\n`).join(""),
     "\n## 建议\n\n优先复核低毛利产品的报价、标准成本和采购成本，避免高销售额掩盖利润压力。\n"
