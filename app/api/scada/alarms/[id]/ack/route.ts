@@ -7,6 +7,6 @@ export const dynamic = "force-dynamic";
 
 export async function POST(_request: Request, context: { params: Promise<{ id: string }> }) {
   const { id } = await context.params;
-  acknowledgeAlarm(db(), Number(id));
+  await acknowledgeAlarm(await db(), Number(id));
   return NextResponse.json({ ok: true });
 }

@@ -12,6 +12,6 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     return NextResponse.json({ ok: false, message: "无效指令" }, { status: 400 });
   }
 
-  const result = commandDevice(db(), id, body.command);
+  const result = await commandDevice(await db(), id, body.command);
   return NextResponse.json(result, { status: result.ok ? 200 : 400 });
 }

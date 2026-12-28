@@ -14,13 +14,13 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
   }
 
   if (body.action === "start") {
-    return NextResponse.json(setErpAiAgentStatus(db(), agentId, "running"));
+    return NextResponse.json(await setErpAiAgentStatus(await db(), agentId, "running"));
   }
   if (body.action === "pause") {
-    return NextResponse.json(setErpAiAgentStatus(db(), agentId, "paused"));
+    return NextResponse.json(await setErpAiAgentStatus(await db(), agentId, "paused"));
   }
   if (body.action === "run") {
-    const result = await runErpAiAgent(db(), agentId, { force: true });
+    const result = await runErpAiAgent(await db(), agentId, { force: true });
     return NextResponse.json(result, { status: result.ok ? 200 : 400 });
   }
 

@@ -3,5 +3,5 @@ import { db } from "@/lib/db";
 import { getMesSnapshot } from "@/lib/mes-simulation";
 
 export async function GET() {
-  return NextResponse.json(getMesSnapshot(db()));
+  return NextResponse.json(await getMesSnapshot(await db()));
 }

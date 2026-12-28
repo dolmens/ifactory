@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { DatabaseSync } from "node:sqlite";
+import type { Database } from "@/lib/database";
 import { db } from "@/lib/db";
 import { getErpSnapshot } from "@/lib/erp-simulation";
 import { chatCompletion, chatCompletionJson, hasModelService } from "@/lib/model-client";
@@ -211,7 +211,7 @@ async function streamModelReport(query: string, controller: ReadableStreamDefaul
       messages.push({
         role: "tool",
         tool_call_id: toolCall.id,
-        content: JSON.stringify(executeTool(toolCall))
+        content: JSON.stringify(await executeTool(toolCall))
       });
     }
   } else if (assistant.content) {
@@ -255,11 +255,11 @@ async function pipeModelStream(response: Response, controller: ReadableStreamDef
 }
 
 async function callModel(payload: Record<string, unknown>, timeoutMs = 12_000) {
-  return chatCompletionJson(payload as { messages: unknown[] }, "agent", timeoutMs);
+  return await chatCompletionJson(payload as { messages: unknown[] }, "agent", timeoutMs);
 }
 
 async function streamLocalAgentBuilder(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
-  const text = buildLocalAgentBuilderReply(query);
+  const text = await buildLocalAgentBuilderReply(query);
   await streamText(text, controller);
 }
 
@@ -271,21 +271,21 @@ async function streamText(text: string, controller: ReadableStreamDefaultControl
 }
 
 async function streamLocalReport(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
-  const database = db();
-  getErpSnapshot(database);
+  const database = await db();
+  await getErpSnapshot(database);
   const normalized = query.toLowerCase();
   const chunks =
     normalized.includes("库存") || normalized.includes("缺货") || normalized.includes("mrp") || normalized.includes("物料")
-      ? formatInventoryReport(getInventoryRisk(database), true)
+      ? formatInventoryReport(await getInventoryRisk(database), true)
       : normalized.includes("采购") || normalized.includes("供应商")
-        ? formatPurchaseReport(getPurchaseSummary(database, { timeRange: "last_30_days", groupBy: "supplier" }), true)
+        ? formatPurchaseReport(await getPurchaseSummary(database, { timeRange: "last_30_days", groupBy: "supplier" }), true)
         : normalized.includes("应收") || normalized.includes("客户")
-          ? formatArReport(getArAging(database), true)
+          ? formatArReport(await getArAging(database), true)
           : normalized.includes("应付")
-            ? formatApReport(getApAging(database), true)
+            ? formatApReport(await getApAging(database), true)
             : normalized.includes("毛利") || normalized.includes("利润")
-              ? formatMarginReport(getMarginSummary(database), true)
-              : formatSalesReport(getSalesSummary(database, { timeRange: "last_30_days", groupBy: "customer" }), true);
+              ? formatMarginReport(await getMarginSummary(database), true)
+              : formatSalesReport(await getSalesSummary(database, { timeRange: "last_30_days", groupBy: "customer" }), true);
 
   for (const chunk of chunks) {
     controller.enqueue(encoder.encode(chunk));
@@ -315,34 +315,34 @@ function tool(name: string, description: string, properties: Record<string, unkn
   return { type: "function", function: { name, description, parameters: { type: "object", properties, required } } };
 }
 
-function executeTool(toolCall: ToolCall) {
+async function executeTool(toolCall: ToolCall) {
   const args = parseArgs(toolCall.function.arguments);
-  const database = db();
-  getErpSnapshot(database);
+  const database = await db();
+  await getErpSnapshot(database);
   switch (toolCall.function.name) {
     case "get_sales_summary":
-      return getSalesSummary(database, { timeRange: stringArg(args.timeRange, "last_30_days"), groupBy: stringArg(args.groupBy, "customer") });
+      return await getSalesSummary(database, { timeRange: stringArg(args.timeRange, "last_30_days"), groupBy: stringArg(args.groupBy, "customer") });
     case "get_purchase_summary":
-      return getPurchaseSummary(database, { timeRange: stringArg(args.timeRange, "last_30_days"), groupBy: stringArg(args.groupBy, "supplier") });
+      return await getPurchaseSummary(database, { timeRange: stringArg(args.timeRange, "last_30_days"), groupBy: stringArg(args.groupBy, "supplier") });
     case "get_inventory_risk":
-      return getInventoryRisk(database);
+      return await getInventoryRisk(database);
     case "get_ar_aging":
-      return getArAging(database);
+      return await getArAging(database);
     case "get_ap_aging":
-      return getApAging(database);
+      return await getApAging(database);
     case "get_margin_summary":
-      return getMarginSummary(database);
+      return await getMarginSummary(database);
     case "get_mrp_suggestions":
-      return getMrpSuggestions(database, { limit: numberArg(args.limit, 30) });
+      return await getMrpSuggestions(database, { limit: numberArg(args.limit, 30) });
     default:
       return { error: `未知工具：${toolCall.function.name}` };
   }
 }
 
-function getSalesSummary(database: DatabaseSync, options: { timeRange: string; groupBy: string }) {
+async function getSalesSummary(database: Database, options: { timeRange: string; groupBy: string }) {
   const where = timeWhere(options.timeRange, "so.order_date");
   const groupExpr = options.groupBy === "product" ? "i.name" : options.groupBy === "status" ? "so.status" : "c.name";
-  const rows = database.prepare(`
+  const rows = await database.prepare(`
     SELECT ${groupExpr} AS label, COUNT(DISTINCT so.id) AS order_count,
       ROUND(SUM(sol.line_amount), 0) AS sales_amount,
       SUM(sol.qty_ordered) AS ordered_qty, SUM(sol.qty_shipped) AS shipped_qty,
@@ -360,10 +360,10 @@ function getSalesSummary(database: DatabaseSync, options: { timeRange: string; g
   return { reportType: "sales_summary", ...options, rows };
 }
 
-function getPurchaseSummary(database: DatabaseSync, options: { timeRange: string; groupBy: string }) {
+async function getPurchaseSummary(database: Database, options: { timeRange: string; groupBy: string }) {
   const where = timeWhere(options.timeRange, "po.order_date");
   const groupExpr = options.groupBy === "item" ? "i.name" : options.groupBy === "status" ? "po.status" : "s.name";
-  const rows = database.prepare(`
+  const rows = await database.prepare(`
     SELECT ${groupExpr} AS label, COUNT(DISTINCT po.id) AS order_count,
       ROUND(SUM(pol.line_amount), 0) AS purchase_amount,
       SUM(pol.qty_ordered) AS ordered_qty, SUM(pol.qty_received) AS received_qty,
@@ -381,8 +381,8 @@ function getPurchaseSummary(database: DatabaseSync, options: { timeRange: string
   return { reportType: "purchase_summary", ...options, rows };
 }
 
-function getInventoryRisk(database: DatabaseSync) {
-  const rows = database.prepare(`
+async function getInventoryRisk(database: Database) {
+  const rows = await database.prepare(`
     SELECT i.item_code, i.name AS item_name, i.item_type, i.safety_stock, i.reorder_point,
       COALESCE(SUM(b.qty_on_hand), 0) AS qty_on_hand, COALESCE(SUM(b.qty_reserved), 0) AS qty_reserved,
       COALESCE(SUM(b.qty_available), 0) AS qty_available,
@@ -401,8 +401,8 @@ function getInventoryRisk(database: DatabaseSync) {
   return { reportType: "inventory_risk", rows };
 }
 
-function getArAging(database: DatabaseSync) {
-  const rows = database.prepare(`
+async function getArAging(database: Database) {
+  const rows = await database.prepare(`
     SELECT c.name AS customer_name, COUNT(ar.id) AS invoice_count,
       ROUND(SUM(ar.amount - ar.paid_amount), 0) AS balance,
       ROUND(SUM(CASE WHEN ar.status = 'overdue' THEN ar.amount - ar.paid_amount ELSE 0 END), 0) AS overdue_amount,
@@ -417,8 +417,8 @@ function getArAging(database: DatabaseSync) {
   return { reportType: "ar_aging", rows };
 }
 
-function getApAging(database: DatabaseSync) {
-  const rows = database.prepare(`
+async function getApAging(database: Database) {
+  const rows = await database.prepare(`
     SELECT s.name AS supplier_name, COUNT(ap.id) AS invoice_count,
       ROUND(SUM(ap.amount - ap.paid_amount), 0) AS balance,
       ROUND(SUM(CASE WHEN ap.status = 'overdue' THEN ap.amount - ap.paid_amount ELSE 0 END), 0) AS overdue_amount,
@@ -433,8 +433,8 @@ function getApAging(database: DatabaseSync) {
   return { reportType: "ap_aging", rows };
 }
 
-function getMarginSummary(database: DatabaseSync) {
-  const rows = database.prepare(`
+async function getMarginSummary(database: Database) {
+  const rows = await database.prepare(`
     SELECT i.name AS product_name, ROUND(SUM(ms.revenue), 0) AS revenue,
       ROUND(SUM(ms.standard_cost), 0) AS standard_cost,
       ROUND(SUM(ms.gross_margin), 0) AS gross_margin,
@@ -448,8 +448,8 @@ function getMarginSummary(database: DatabaseSync) {
   return { reportType: "margin_summary", rows };
 }
 
-function getMrpSuggestions(database: DatabaseSync, options: { limit: number }) {
-  const rows = database.prepare(`
+async function getMrpSuggestions(database: Database, options: { limit: number }) {
+  const rows = await database.prepare(`
     SELECT r.run_no, i.item_code, i.name AS item_name, i.item_type,
       ms.demand_qty, ms.on_hand_qty, ms.incoming_qty, ms.shortage_qty,
       ms.suggested_order_qty, ms.suggestion_type, ms.suggested_due_date
@@ -463,7 +463,7 @@ function getMrpSuggestions(database: DatabaseSync, options: { limit: number }) {
   return { reportType: "mrp_suggestions", rows };
 }
 
-function formatSalesReport(data: ReturnType<typeof getSalesSummary>, localMode: boolean) {
+function formatSalesReport(data: Awaited<ReturnType<typeof getSalesSummary>>, localMode: boolean) {
   const rows = data.rows as Array<{ label: string; order_count: number; sales_amount: number; ordered_qty: number; shipped_qty: number; fulfillment_rate: number | null; overdue_count: number }>;
   return [
     "# 销售订单统计\n\n",
@@ -474,7 +474,7 @@ function formatSalesReport(data: ReturnType<typeof getSalesSummary>, localMode: 
   ].filter(Boolean);
 }
 
-function formatPurchaseReport(data: ReturnType<typeof getPurchaseSummary>, localMode: boolean) {
+function formatPurchaseReport(data: Awaited<ReturnType<typeof getPurchaseSummary>>, localMode: boolean) {
   const rows = data.rows as Array<{ label: string; order_count: number; purchase_amount: number; ordered_qty: number; received_qty: number; receipt_rate: number | null; overdue_count: number }>;
   return [
     "# 采购订单统计\n\n",
@@ -485,7 +485,7 @@ function formatPurchaseReport(data: ReturnType<typeof getPurchaseSummary>, local
   ].filter(Boolean);
 }
 
-function formatInventoryReport(data: ReturnType<typeof getInventoryRisk>, localMode: boolean) {
+function formatInventoryReport(data: Awaited<ReturnType<typeof getInventoryRisk>>, localMode: boolean) {
   const rows = data.rows as Array<{ item_code: string; item_name: string; stock_status: string; qty_on_hand: number; qty_reserved: number; qty_available: number; safety_stock: number; reorder_point: number }>;
   return [
     "# 库存风险分析\n\n",
@@ -496,12 +496,12 @@ function formatInventoryReport(data: ReturnType<typeof getInventoryRisk>, localM
   ].filter(Boolean);
 }
 
-function formatArReport(data: ReturnType<typeof getArAging>, localMode: boolean) {
+function formatArReport(data: Awaited<ReturnType<typeof getArAging>>, localMode: boolean) {
   const rows = data.rows as Array<{ customer_name: string; invoice_count: number; balance: number; overdue_amount: number; latest_due_date: string }>;
   return formatAging("应收账款逾期分析", "客户", rows.map((row) => [row.customer_name, row.invoice_count, row.balance, row.overdue_amount, row.latest_due_date]), localMode);
 }
 
-function formatApReport(data: ReturnType<typeof getApAging>, localMode: boolean) {
+function formatApReport(data: Awaited<ReturnType<typeof getApAging>>, localMode: boolean) {
   const rows = data.rows as Array<{ supplier_name: string; invoice_count: number; balance: number; overdue_amount: number; latest_due_date: string }>;
   return formatAging("应付账款分析", "供应商", rows.map((row) => [row.supplier_name, row.invoice_count, row.balance, row.overdue_amount, row.latest_due_date]), localMode);
 }
@@ -516,7 +516,7 @@ function formatAging(title: string, label: string, rows: Array<[string, number, 
   ].filter(Boolean);
 }
 
-function formatMarginReport(data: ReturnType<typeof getMarginSummary>, localMode: boolean) {
+function formatMarginReport(data: Awaited<ReturnType<typeof getMarginSummary>>, localMode: boolean) {
   const rows = data.rows as Array<{ product_name: string; revenue: number; standard_cost: number; gross_margin: number; gross_margin_rate: number; order_count: number }>;
   return [
     "# 产品毛利分析\n\n",
@@ -566,15 +566,15 @@ function looksLikeReportRequest(value: string) {
   return ["查询", "统计", "报表", "分析", "查看", "排行", "最近"].some((word) => value.includes(word));
 }
 
-function buildLocalAgentBuilderReply(query: string) {
+async function buildLocalAgentBuilderReply(query: string) {
   const isSchedule = /(每天|每周|每月|早上|晚上|定时|周期)/.test(query);
   const isPurchase = /(采购|供应商|缺货|缺料|MRP|库存|物料|原材料)/i.test(query);
   const hasApproval = /(审批|批准|由我|草案)/.test(query);
   const hasRawMaterialScope = /(原材料|raw)/i.test(query);
   const hasSupplierRating = /(A级|A 级|rating|评级)/i.test(query);
-  const shortageMatch = /(\d+)\s*天.*(缺货|缺料)|预计.*?(\d+)\s*天/i.exec(query);
+  const shortageMatch = await /(\d+)\s*天.*(缺货|缺料)|预计.*?(\d+)\s*天/i.exec(query);
   const shortageDays = Number(shortageMatch?.[1] ?? shortageMatch?.[3] ?? 0) || 7;
-  const amountMatch = /(不超过|以内|上限|小于|<=?)\s*(\d+(?:\.\d+)?)\s*(万|元)?/.exec(query);
+  const amountMatch = await /(不超过|以内|上限|小于|<=?)\s*(\d+(?:\.\d+)?)\s*(万|元)?/.exec(query);
   const amountLimit = amountMatch ? Number(amountMatch[2]) * (amountMatch[3] === "万" ? 10000 : 1) : 0;
   const missing: string[] = [];
   if (!isSchedule && !/(当.+时|如果.+就|库存|MRP|订单|变化|触发)/.test(query)) {

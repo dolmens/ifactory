@@ -4,6 +4,6 @@ import { getSnapshot } from "@/lib/db";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export function GET() {
-  return NextResponse.json(getSnapshot());
+export async function GET() {
+  return NextResponse.json(await getSnapshot());
 }

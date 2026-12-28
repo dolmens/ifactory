@@ -1,4 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
+import type { Database } from "./database";
+import { getSimulationIntervalMs, isSimulationEnabled } from "./simulation-config";
 import type { Device, InjectedFault, Tag } from "./types";
 
 const SECOND_LIMIT = 60 * 60;
@@ -98,37 +99,43 @@ export const faultScenarios: FaultScenario[] = [
   }
 ];
 
-export function runSimulation(database: DatabaseSync) {
+export async function runSimulation(database: Database) {
+  if (!isSimulationEnabled("SCADA")) return;
+
   const nowMs = Date.now();
-  const state = database.prepare("SELECT value_json FROM simulation_state WHERE key = 'last_tick'").get() as
+  const state = (await database.prepare("SELECT value_json FROM simulation_state WHERE key = 'last_tick'").get()) as
     | { value_json: string }
     | undefined;
   const lastTick = state ? Number(JSON.parse(state.value_json)) : nowMs;
-  const steps = Math.max(1, Math.min(4, Math.floor((nowMs - lastTick) / 1000)));
+  const elapsedMs = nowMs - lastTick;
+  const minIntervalMs = getSimulationIntervalMs("SCADA");
+  if (elapsedMs < minIntervalMs) return;
+
+  const steps = Math.max(1, Math.min(4, Math.floor(elapsedMs / 1000)));
 
   for (let i = 0; i < steps; i++) {
-    tick(database, new Date(lastTick + (i + 1) * 1000));
+    await tick(database, new Date(lastTick + (i + 1) * 1000));
   }
 
   const now = new Date().toISOString();
-  database
+  await database
     .prepare(
       "INSERT INTO simulation_state(key, value_json, updated_at) VALUES ('last_tick', ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at"
     )
     .run(JSON.stringify(nowMs), now);
 
-  cleanup(database);
+  await cleanup(database);
 }
 
-function tick(database: DatabaseSync, date: Date) {
+async function tick(database: Database, date: Date) {
   const now = date.toISOString();
-  updateDeviceStates(database, now);
-  updateTagValues(database, now);
-  applyRules(database, now);
+  await updateDeviceStates(database, now);
+  await updateTagValues(database, now);
+  await applyRules(database, now);
 }
 
-function updateDeviceStates(database: DatabaseSync, now: string) {
-  const devices = database.prepare("SELECT * FROM devices").all() as Device[];
+async function updateDeviceStates(database: Database, now: string) {
+  const devices = (await database.prepare("SELECT * FROM devices").all()) as Device[];
   const update = database.prepare(`
     UPDATE devices
     SET actual_state = ?, runtime_seconds = ?, current_speed_percent = ?, health_score = ?, updated_at = ?
@@ -154,14 +161,14 @@ function updateDeviceStates(database: DatabaseSync, now: string) {
     const runtime = actual === "running" ? device.runtime_seconds + 1 : device.runtime_seconds;
     const health = clamp(device.health_score - (actual === "running" ? 0.0008 : 0.0001), 55, 100);
 
-    update.run(actual, runtime, round(speed), round(health, 2), now, device.id);
+    await update.run(actual, runtime, round(speed), round(health, 2), now, device.id);
   }
 }
 
-function updateTagValues(database: DatabaseSync, now: string) {
-  const devices = Object.fromEntries((database.prepare("SELECT * FROM devices").all() as Device[]).map((device) => [device.id, device]));
-  const tags = database.prepare("SELECT * FROM tags WHERE enabled = 1").all() as Tag[];
-  const faults = readFaultState(database);
+async function updateTagValues(database: Database, now: string) {
+  const devices = Object.fromEntries(((await database.prepare("SELECT * FROM devices").all()) as Device[]).map((device) => [device.id, device]));
+  const tags = (await database.prepare("SELECT * FROM tags WHERE enabled = 1").all()) as Tag[];
+  const faults = await readFaultState(database);
   const update = database.prepare("UPDATE tags SET current_value = ? WHERE id = ?");
   const insertReading = database.prepare("INSERT INTO tag_readings(tag_id, value, granularity, recorded_at) VALUES (?, ?, 'second', ?)");
 
@@ -230,7 +237,7 @@ function updateTagValues(database: DatabaseSync, now: string) {
         next = approach(next, devices["cnc-lathe-01"]?.actual_state === "running" ? 48 + jitter(4) : 0, 4);
         break;
       case "quality-rate":
-        next = clamp(97.2 + jitter(0.4) - (Number(tagValue(database, "lathe-vibration")) > 7 ? 3 : 0), 88, 99.8);
+        next = clamp(97.2 + jitter(0.4) - (Number(await tagValue(database, "lathe-vibration")) > 7 ? 3 : 0), 88, 99.8);
         break;
       default:
         next = clamp(next + jitter(1), 0, 100);
@@ -238,96 +245,96 @@ function updateTagValues(database: DatabaseSync, now: string) {
 
     next = applyFaultOverride(tag.id, next, faults);
     next = round(next, tag.unit === "MPa" ? 2 : 1);
-    update.run(next, tag.id);
-    insertReading.run(tag.id, next, now);
+    await update.run(next, tag.id);
+    await insertReading.run(tag.id, next, now);
   }
 }
 
-function applyRules(database: DatabaseSync, now: string) {
+async function applyRules(database: Database, now: string) {
   const enabledRules = new Set(
-    (database.prepare("SELECT code FROM control_rules WHERE enabled = 1").all() as Array<{ code: string }>).map((rule) => rule.code)
+    ((await database.prepare("SELECT code FROM control_rules WHERE enabled = 1").all()) as Array<{ code: string }>).map((rule) => rule.code)
   );
 
-  const coolantLevel = Number(tagValue(database, "coolant-level"));
-  const spindleTemp = Math.max(Number(tagValue(database, "lathe-spindle-temp")), Number(tagValue(database, "mill-spindle-temp")));
-  const hydraulicPressure = Number(tagValue(database, "hydraulic-pressure"));
-  const airPressure = Number(tagValue(database, "air-pressure"));
-  const chipLoad = Number(tagValue(database, "chip-conveyor-load"));
-  const conveyorSpeed = Number(tagValue(database, "work-conveyor-speed"));
-  const conveyorCurrent = Number(tagValue(database, "work-conveyor-current"));
-  const furnaceTemp = Number(tagValue(database, "furnace-temp"));
-  const vibration = Number(tagValue(database, "lathe-vibration"));
+  const coolantLevel = Number(await tagValue(database, "coolant-level"));
+  const spindleTemp = Math.max(Number(await tagValue(database, "lathe-spindle-temp")), Number(await tagValue(database, "mill-spindle-temp")));
+  const hydraulicPressure = Number(await tagValue(database, "hydraulic-pressure"));
+  const airPressure = Number(await tagValue(database, "air-pressure"));
+  const chipLoad = Number(await tagValue(database, "chip-conveyor-load"));
+  const conveyorSpeed = Number(await tagValue(database, "work-conveyor-speed"));
+  const conveyorCurrent = Number(await tagValue(database, "work-conveyor-current"));
+  const furnaceTemp = Number(await tagValue(database, "furnace-temp"));
+  const vibration = Number(await tagValue(database, "lathe-vibration"));
 
   if (enabledRules.has("COOLANT_LOW_LIMIT")) {
     if (coolantLevel < 25) {
-      raiseAlarm(database, "coolant-tank-01", "coolant-level", "COOLANT_LOW", "冷却液液位偏低", "冷却液液位不足，CNC 启动受到限制。", coolantLevel < 12 ? "critical" : "warning", coolantLevel, 25, now);
+      await raiseAlarm(database, "coolant-tank-01", "coolant-level", "COOLANT_LOW", "冷却液液位偏低", "冷却液液位不足，CNC 启动受到限制。", coolantLevel < 12 ? "critical" : "warning", coolantLevel, 25, now);
       if (coolantLevel < 12) {
-        stopDevice(database, "cnc-lathe-01", "rule-coolant-low", "冷却液严重低液位，停止 1# CNC 车床。", now);
-        stopDevice(database, "cnc-mill-01", "rule-coolant-low", "冷却液严重低液位，停止 CNC 加工中心。", now);
+        await stopDevice(database, "cnc-lathe-01", "rule-coolant-low", "冷却液严重低液位，停止 1# CNC 车床。", now);
+        await stopDevice(database, "cnc-mill-01", "rule-coolant-low", "冷却液严重低液位，停止 CNC 加工中心。", now);
       }
     } else {
-      clearAlarm(database, "COOLANT_LOW", now);
+      await clearAlarm(database, "COOLANT_LOW", now);
     }
   }
 
   if (enabledRules.has("SPINDLE_HIGH_TEMP")) {
     if (spindleTemp > 80) {
-      raiseAlarm(database, "cnc-mill-01", "mill-spindle-temp", "SPINDLE_HOT", "主轴温度过高", "主轴温度超过阈值，冷却风机已接管。", spindleTemp > 92 ? "critical" : "warning", spindleTemp, 80, now);
-      startDevice(database, "cooling-fan-01", "rule-spindle-hot", "主轴温度过高，启动冷却风机。", now);
+      await raiseAlarm(database, "cnc-mill-01", "mill-spindle-temp", "SPINDLE_HOT", "主轴温度过高", "主轴温度超过阈值，冷却风机已接管。", spindleTemp > 92 ? "critical" : "warning", spindleTemp, 80, now);
+      await startDevice(database, "cooling-fan-01", "rule-spindle-hot", "主轴温度过高，启动冷却风机。", now);
     } else if (spindleTemp < 65) {
-      clearAlarm(database, "SPINDLE_HOT", now);
-      stopDevice(database, "cooling-fan-01", "rule-spindle-hot", "主轴温度恢复，停止冷却风机。", now);
+      await clearAlarm(database, "SPINDLE_HOT", now);
+      await stopDevice(database, "cooling-fan-01", "rule-spindle-hot", "主轴温度恢复，停止冷却风机。", now);
     }
   }
 
   if (enabledRules.has("HYD_PRESSURE_LOW")) {
     if (hydraulicPressure < 4.5) {
-      raiseAlarm(database, "hydraulic-01", "hydraulic-pressure", "HYD_LOW", "液压压力不足", "液压压力不足，相关加工设备已保护停机。", "critical", hydraulicPressure, 4.5, now);
-      stopDevice(database, "drill-tap-01", "rule-hydraulic-low", "液压压力不足，停止钻孔攻丝单元。", now);
+      await raiseAlarm(database, "hydraulic-01", "hydraulic-pressure", "HYD_LOW", "液压压力不足", "液压压力不足，相关加工设备已保护停机。", "critical", hydraulicPressure, 4.5, now);
+      await stopDevice(database, "drill-tap-01", "rule-hydraulic-low", "液压压力不足，停止钻孔攻丝单元。", now);
     } else {
-      clearAlarm(database, "HYD_LOW", now);
+      await clearAlarm(database, "HYD_LOW", now);
     }
   }
 
   if (airPressure > 0.75) {
-    raiseAlarm(database, "air-compressor-01", "air-pressure", "AIR_HIGH", "气源压力偏高", "气源压力超过上限，泄压阀已打开。", "warning", airPressure, 0.75, now);
-    startDevice(database, "relief-valve-01", null, "气压偏高，打开泄压阀。", now);
+    await raiseAlarm(database, "air-compressor-01", "air-pressure", "AIR_HIGH", "气源压力偏高", "气源压力超过上限，泄压阀已打开。", "warning", airPressure, 0.75, now);
+    await startDevice(database, "relief-valve-01", null, "气压偏高，打开泄压阀。", now);
   } else if (airPressure < 0.55) {
-    clearAlarm(database, "AIR_HIGH", now);
-    stopDevice(database, "relief-valve-01", null, "气压恢复，关闭泄压阀。", now);
+    await clearAlarm(database, "AIR_HIGH", now);
+    await stopDevice(database, "relief-valve-01", null, "气压恢复，关闭泄压阀。", now);
   }
 
   if (enabledRules.has("CHIP_CONVEYOR_BLOCK")) {
     if (chipLoad > 92) {
-      raiseAlarm(database, "chip-conveyor-01", "chip-conveyor-load", "CHIP_BLOCK", "排屑机堵转", "排屑机负载异常升高，设备已停止。", "emergency", chipLoad, 92, now);
-      stopDevice(database, "chip-conveyor-01", "rule-chip-block", "排屑机堵转，停止设备。", now);
+      await raiseAlarm(database, "chip-conveyor-01", "chip-conveyor-load", "CHIP_BLOCK", "排屑机堵转", "排屑机负载异常升高，设备已停止。", "emergency", chipLoad, 92, now);
+      await stopDevice(database, "chip-conveyor-01", "rule-chip-block", "排屑机堵转，停止设备。", now);
     } else if (chipLoad < 70) {
-      clearAlarm(database, "CHIP_BLOCK", now);
+      await clearAlarm(database, "CHIP_BLOCK", now);
     }
   }
 
   if (enabledRules.has("WORK_CONVEYOR_LOAD") && conveyorSpeed > 80 && conveyorCurrent > 12) {
-    setDeviceSpeed(database, "work-conveyor-01", 60, "rule-conveyor-load", "工件输送线负载偏高，自动降速到 60%。", now);
+    await setDeviceSpeed(database, "work-conveyor-01", 60, "rule-conveyor-load", "工件输送线负载偏高，自动降速到 60%。", now);
   }
 
   if (enabledRules.has("FURNACE_OVER_TEMP")) {
     if (furnaceTemp > 735) {
-      raiseAlarm(database, "furnace-01", "furnace-temp", "FURNACE_OVER", "热处理炉温度超限", "热处理炉温度超过工艺上限，加热已停止。", furnaceTemp > 760 ? "emergency" : "critical", furnaceTemp, 735, now);
-      stopDevice(database, "furnace-01", "rule-furnace-hot", "热处理炉超温，停止加热。", now);
+      await raiseAlarm(database, "furnace-01", "furnace-temp", "FURNACE_OVER", "热处理炉温度超限", "热处理炉温度超过工艺上限，加热已停止。", furnaceTemp > 760 ? "emergency" : "critical", furnaceTemp, 735, now);
+      await stopDevice(database, "furnace-01", "rule-furnace-hot", "热处理炉超温，停止加热。", now);
     } else if (furnaceTemp < 710) {
-      clearAlarm(database, "FURNACE_OVER", now);
+      await clearAlarm(database, "FURNACE_OVER", now);
     }
   }
 
   if (vibration > 7.5) {
-    raiseAlarm(database, "cnc-lathe-01", "lathe-vibration", "SPINDLE_VIB", "主轴振动偏高", "主轴振动持续偏高，建议检查刀具与夹具状态。", vibration > 10 ? "critical" : "warning", vibration, 7.5, now);
+    await raiseAlarm(database, "cnc-lathe-01", "lathe-vibration", "SPINDLE_VIB", "主轴振动偏高", "主轴振动持续偏高，建议检查刀具与夹具状态。", vibration > 10 ? "critical" : "warning", vibration, 7.5, now);
   } else if (vibration < 5.5) {
-    clearAlarm(database, "SPINDLE_VIB", now);
+    await clearAlarm(database, "SPINDLE_VIB", now);
   }
 }
 
-export function commandDevice(database: DatabaseSync, deviceId: string, command: "run" | "stop") {
-  const device = database.prepare("SELECT * FROM devices WHERE id = ?").get(deviceId) as Device | undefined;
+export async function commandDevice(database: Database, deviceId: string, command: "run" | "stop") {
+  const device = (await database.prepare("SELECT * FROM devices WHERE id = ?").get(deviceId)) as Device | undefined;
   if (!device) {
     return { ok: false, message: "设备不存在" };
   }
@@ -336,15 +343,15 @@ export function commandDevice(database: DatabaseSync, deviceId: string, command:
   }
 
   const now = new Date().toISOString();
-  database
+  await database
     .prepare("UPDATE devices SET command_state = ?, mode = 'manual', updated_at = ? WHERE id = ?")
     .run(command, now, deviceId);
-  insertAction(database, null, deviceId, "manual", "command", device.command_state, command, null, "success", `手动${command === "run" ? "启动" : "停止"} ${device.name}`, now);
+  await insertAction(database, null, deviceId, "manual", "command", device.command_state, command, null, "success", `手动${command === "run" ? "启动" : "停止"} ${device.name}`, now);
   return { ok: true };
 }
 
-export function setManualSpeed(database: DatabaseSync, deviceId: string, targetSpeedPercent: number) {
-  const device = database.prepare("SELECT * FROM devices WHERE id = ?").get(deviceId) as Device | undefined;
+export async function setManualSpeed(database: Database, deviceId: string, targetSpeedPercent: number) {
+  const device = (await database.prepare("SELECT * FROM devices WHERE id = ?").get(deviceId)) as Device | undefined;
   if (!device) {
     return { ok: false, message: "设备不存在" };
   }
@@ -354,67 +361,67 @@ export function setManualSpeed(database: DatabaseSync, deviceId: string, targetS
 
   const value = clamp(targetSpeedPercent, 0, 100);
   const now = new Date().toISOString();
-  database.prepare("UPDATE devices SET target_speed_percent = ?, mode = 'manual', updated_at = ? WHERE id = ?").run(value, now, deviceId);
-  insertAction(database, null, deviceId, "manual", "set_speed", String(device.target_speed_percent), String(value), value, "success", `手动设定 ${device.name} 速度为 ${value}%`, now);
+  await database.prepare("UPDATE devices SET target_speed_percent = ?, mode = 'manual', updated_at = ? WHERE id = ?").run(value, now, deviceId);
+  await insertAction(database, null, deviceId, "manual", "set_speed", String(device.target_speed_percent), String(value), value, "success", `手动设定 ${device.name} 速度为 ${value}%`, now);
   return { ok: true };
 }
 
-export function injectFault(database: DatabaseSync, faultCode: string) {
+export async function injectFault(database: Database, faultCode: string) {
   const scenario = faultScenarios.find((item) => item.code === faultCode);
   if (!scenario) {
     return { ok: false, message: "故障类型不存在" };
   }
 
   const now = new Date().toISOString();
-  const state = readFaultState(database);
+  const state = await readFaultState(database);
   state[scenario.code] = state[scenario.code] ?? { startedAt: now };
-  writeFaultState(database, state, now);
-  database.prepare("UPDATE tags SET current_value = ? WHERE id = ?").run(scenario.value, scenario.tagId);
-  database
+  await writeFaultState(database, state, now);
+  await database.prepare("UPDATE tags SET current_value = ? WHERE id = ?").run(scenario.value, scenario.tagId);
+  await database
     .prepare("INSERT INTO tag_readings(tag_id, value, granularity, recorded_at) VALUES (?, ?, 'second', ?)")
     .run(scenario.tagId, scenario.value, now);
-  insertAction(database, null, scenario.deviceId, "manual", "inject_fault", null, scenario.code, scenario.value, "success", scenario.message, now);
-  return { ok: true, faults: getInjectedFaults(database) };
+  await insertAction(database, null, scenario.deviceId, "manual", "inject_fault", null, scenario.code, scenario.value, "success", scenario.message, now);
+  return { ok: true, faults: await getInjectedFaults(database) };
 }
 
-export function clearInjectedFault(database: DatabaseSync, faultCode: string) {
+export async function clearInjectedFault(database: Database, faultCode: string) {
   const scenario = faultScenarios.find((item) => item.code === faultCode);
   if (!scenario) {
     return { ok: false, message: "故障类型不存在" };
   }
 
   const now = new Date().toISOString();
-  const state = readFaultState(database);
+  const state = await readFaultState(database);
   delete state[scenario.code];
-  writeFaultState(database, state, now);
-  database.prepare("UPDATE tags SET current_value = ? WHERE id = ?").run(scenario.recoveryValue, scenario.tagId);
-  database
+  await writeFaultState(database, state, now);
+  await database.prepare("UPDATE tags SET current_value = ? WHERE id = ?").run(scenario.recoveryValue, scenario.tagId);
+  await database
     .prepare("INSERT INTO tag_readings(tag_id, value, granularity, recorded_at) VALUES (?, ?, 'second', ?)")
     .run(scenario.tagId, scenario.recoveryValue, now);
-  clearAlarm(database, scenario.alarmCode, now);
-  insertAction(database, null, scenario.deviceId, "manual", "clear_fault", scenario.code, null, scenario.recoveryValue, "success", `恢复${scenario.title}注入。`, now);
-  return { ok: true, faults: getInjectedFaults(database) };
+  await clearAlarm(database, scenario.alarmCode, now);
+  await insertAction(database, null, scenario.deviceId, "manual", "clear_fault", scenario.code, null, scenario.recoveryValue, "success", `恢复${scenario.title}注入。`, now);
+  return { ok: true, faults: await getInjectedFaults(database) };
 }
 
-export function clearAllInjectedFaults(database: DatabaseSync) {
+export async function clearAllInjectedFaults(database: Database) {
   const now = new Date().toISOString();
-  const state = readFaultState(database);
+  const state = await readFaultState(database);
   for (const code of Object.keys(state)) {
     const scenario = faultScenarios.find((item) => item.code === code);
     if (!scenario) continue;
-    database.prepare("UPDATE tags SET current_value = ? WHERE id = ?").run(scenario.recoveryValue, scenario.tagId);
-    database
+    await database.prepare("UPDATE tags SET current_value = ? WHERE id = ?").run(scenario.recoveryValue, scenario.tagId);
+    await database
       .prepare("INSERT INTO tag_readings(tag_id, value, granularity, recorded_at) VALUES (?, ?, 'second', ?)")
       .run(scenario.tagId, scenario.recoveryValue, now);
-    clearAlarm(database, scenario.alarmCode, now);
-    insertAction(database, null, scenario.deviceId, "manual", "clear_fault", scenario.code, null, scenario.recoveryValue, "success", `恢复${scenario.title}注入。`, now);
+    await clearAlarm(database, scenario.alarmCode, now);
+    await insertAction(database, null, scenario.deviceId, "manual", "clear_fault", scenario.code, null, scenario.recoveryValue, "success", `恢复${scenario.title}注入。`, now);
   }
-  writeFaultState(database, {}, now);
+  await writeFaultState(database, {}, now);
   return { ok: true, faults: [] };
 }
 
-export function getInjectedFaults(database: DatabaseSync): InjectedFault[] {
-  const state = readFaultState(database);
+export async function getInjectedFaults(database: Database): Promise<InjectedFault[]> {
+  const state = await readFaultState(database);
   return Object.entries(state)
     .map(([code, value]) => {
       const scenario = faultScenarios.find((item) => item.code === code);
@@ -431,47 +438,47 @@ export function getInjectedFaults(database: DatabaseSync): InjectedFault[] {
     .filter((item): item is InjectedFault => Boolean(item));
 }
 
-export function acknowledgeAlarm(database: DatabaseSync, alarmId: number) {
+export async function acknowledgeAlarm(database: Database, alarmId: number) {
   const now = new Date().toISOString();
-  database
+  await database
     .prepare("UPDATE alarms SET status = 'acknowledged', acknowledged_at = ?, updated_at = ? WHERE id = ? AND status = 'active'")
     .run(now, now, alarmId);
 }
 
-export function toggleRule(database: DatabaseSync, ruleId: string) {
-  database.prepare("UPDATE control_rules SET enabled = CASE enabled WHEN 1 THEN 0 ELSE 1 END WHERE id = ?").run(ruleId);
+export async function toggleRule(database: Database, ruleId: string) {
+  await database.prepare("UPDATE control_rules SET enabled = CASE enabled WHEN 1 THEN 0 ELSE 1 END WHERE id = ?").run(ruleId);
 }
 
-function startDevice(database: DatabaseSync, deviceId: string, ruleId: string | null, message: string, now: string) {
-  setCommand(database, deviceId, "run", ruleId, message, now);
+async function startDevice(database: Database, deviceId: string, ruleId: string | null, message: string, now: string) {
+  await setCommand(database, deviceId, "run", ruleId, message, now);
 }
 
-function stopDevice(database: DatabaseSync, deviceId: string, ruleId: string | null, message: string, now: string) {
-  setCommand(database, deviceId, "stop", ruleId, message, now);
+async function stopDevice(database: Database, deviceId: string, ruleId: string | null, message: string, now: string) {
+  await setCommand(database, deviceId, "stop", ruleId, message, now);
 }
 
-function setCommand(database: DatabaseSync, deviceId: string, command: "run" | "stop", ruleId: string | null, message: string, now: string) {
-  const device = database.prepare("SELECT * FROM devices WHERE id = ?").get(deviceId) as Device | undefined;
+async function setCommand(database: Database, deviceId: string, command: "run" | "stop", ruleId: string | null, message: string, now: string) {
+  const device = (await database.prepare("SELECT * FROM devices WHERE id = ?").get(deviceId)) as Device | undefined;
   if (!device || device.mode !== "auto" || device.command_state === command) {
     return;
   }
-  database.prepare("UPDATE devices SET command_state = ?, updated_at = ? WHERE id = ?").run(command, now, deviceId);
-  if (ruleId) database.prepare("UPDATE control_rules SET last_triggered_at = ? WHERE id = ?").run(now, ruleId);
-  insertAction(database, ruleId, deviceId, "rule", "command", device.command_state, command, null, "success", message, now);
+  await database.prepare("UPDATE devices SET command_state = ?, updated_at = ? WHERE id = ?").run(command, now, deviceId);
+  if (ruleId) await database.prepare("UPDATE control_rules SET last_triggered_at = ? WHERE id = ?").run(now, ruleId);
+  await insertAction(database, ruleId, deviceId, "rule", "command", device.command_state, command, null, "success", message, now);
 }
 
-function setDeviceSpeed(database: DatabaseSync, deviceId: string, speed: number, ruleId: string, message: string, now: string) {
-  const device = database.prepare("SELECT * FROM devices WHERE id = ?").get(deviceId) as Device | undefined;
+async function setDeviceSpeed(database: Database, deviceId: string, speed: number, ruleId: string, message: string, now: string) {
+  const device = (await database.prepare("SELECT * FROM devices WHERE id = ?").get(deviceId)) as Device | undefined;
   if (!device || device.mode !== "auto" || Math.abs(device.target_speed_percent - speed) < 1) {
     return;
   }
-  database.prepare("UPDATE devices SET target_speed_percent = ?, updated_at = ? WHERE id = ?").run(speed, now, deviceId);
-  database.prepare("UPDATE control_rules SET last_triggered_at = ? WHERE id = ?").run(now, ruleId);
-  insertAction(database, ruleId, deviceId, "rule", "set_speed", String(device.target_speed_percent), String(speed), speed, "success", message, now);
+  await database.prepare("UPDATE devices SET target_speed_percent = ?, updated_at = ? WHERE id = ?").run(speed, now, deviceId);
+  await database.prepare("UPDATE control_rules SET last_triggered_at = ? WHERE id = ?").run(now, ruleId);
+  await insertAction(database, ruleId, deviceId, "rule", "set_speed", String(device.target_speed_percent), String(speed), speed, "success", message, now);
 }
 
-function raiseAlarm(
-  database: DatabaseSync,
+async function raiseAlarm(
+  database: Database,
   deviceId: string,
   tagId: string | null,
   code: string,
@@ -482,30 +489,30 @@ function raiseAlarm(
   threshold: number,
   now: string
 ) {
-  const active = database
+  const active = (await database
     .prepare("SELECT id FROM alarms WHERE alarm_code = ? AND status != 'cleared' ORDER BY triggered_at DESC LIMIT 1")
-    .get(code) as { id: number } | undefined;
+    .get(code)) as { id: number } | undefined;
   if (active) {
-    database
+    await database
       .prepare("UPDATE alarms SET severity = ?, value = ?, threshold = ?, updated_at = ? WHERE id = ?")
       .run(severity, value, threshold, now, active.id);
     return;
   }
-  database
+  await database
     .prepare(
       "INSERT INTO alarms(device_id, tag_id, alarm_code, title, message, severity, status, value, threshold, triggered_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?, ?)"
     )
     .run(deviceId, tagId, code, title, message, severity, value, threshold, now, now, now);
 }
 
-function clearAlarm(database: DatabaseSync, code: string, now: string) {
-  database
+async function clearAlarm(database: Database, code: string, now: string) {
+  await database
     .prepare("UPDATE alarms SET status = 'cleared', cleared_at = ?, updated_at = ? WHERE alarm_code = ? AND status != 'cleared'")
     .run(now, now, code);
 }
 
-function insertAction(
-  database: DatabaseSync,
+async function insertAction(
+  database: Database,
   ruleId: string | null,
   deviceId: string,
   source: string,
@@ -517,7 +524,7 @@ function insertAction(
   message: string,
   now: string
 ) {
-  database
+  await database
     .prepare(
       "INSERT INTO control_actions(rule_id, device_id, source, action_type, from_state, to_state, setpoint_value, result, message, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
@@ -532,8 +539,8 @@ function applyFaultOverride(tagId: string, value: number, faults: FaultState) {
   return scenario.value + jitter(scenario.jitter);
 }
 
-function readFaultState(database: DatabaseSync): FaultState {
-  const row = database.prepare("SELECT value_json FROM simulation_state WHERE key = ?").get(FAULT_STATE_KEY) as
+async function readFaultState(database: Database): Promise<FaultState> {
+  const row = (await database.prepare("SELECT value_json FROM simulation_state WHERE key = ?").get(FAULT_STATE_KEY)) as
     | { value_json: string }
     | undefined;
   if (!row) {
@@ -547,24 +554,24 @@ function readFaultState(database: DatabaseSync): FaultState {
   }
 }
 
-function writeFaultState(database: DatabaseSync, state: FaultState, now: string) {
-  database
+async function writeFaultState(database: Database, state: FaultState, now: string) {
+  await database
     .prepare(
       "INSERT INTO simulation_state(key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at"
     )
     .run(FAULT_STATE_KEY, JSON.stringify(state), now);
 }
 
-function tagValue(database: DatabaseSync, tagId: string) {
-  const tag = database.prepare("SELECT current_value FROM tags WHERE id = ?").get(tagId) as { current_value: number } | undefined;
+async function tagValue(database: Database, tagId: string) {
+  const tag = (await database.prepare("SELECT current_value FROM tags WHERE id = ?").get(tagId)) as { current_value: number } | undefined;
   return tag?.current_value ?? 0;
 }
 
-function cleanup(database: DatabaseSync) {
-  database.prepare("DELETE FROM tag_readings WHERE granularity = 'second' AND recorded_at < datetime('now', '-1 hour')").run();
-  database.prepare("DELETE FROM tag_readings WHERE granularity = 'minute' AND recorded_at < datetime('now', '-7 days')").run();
-  database.prepare("DELETE FROM alarms WHERE status = 'cleared' AND cleared_at < datetime('now', '-90 days')").run();
-  database.prepare("DELETE FROM control_actions WHERE created_at < datetime('now', '-90 days')").run();
+async function cleanup(database: Database) {
+  await database.prepare("DELETE FROM tag_readings WHERE granularity = 'second' AND recorded_at < datetime('now', '-1 hour')").run();
+  await database.prepare("DELETE FROM tag_readings WHERE granularity = 'minute' AND recorded_at < datetime('now', '-7 days')").run();
+  await database.prepare("DELETE FROM alarms WHERE status = 'cleared' AND cleared_at < datetime('now', '-90 days')").run();
+  await database.prepare("DELETE FROM control_actions WHERE created_at < datetime('now', '-90 days')").run();
 }
 
 function approach(current: number, target: number, step: number) {

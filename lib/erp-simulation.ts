@@ -1,4 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
+import type { Database } from "./database";
+import { getSimulationIntervalMs, isSimulationEnabled } from "./simulation-config";
 import type {
   ErpApInvoice,
   ErpArInvoice,
@@ -83,8 +84,8 @@ const boms: Record<string, Array<[string, number, number]>> = {
   "FG-HVB-3300": [["RM-42CRMO", 1, 0.04], ["CON-CLEANER", 0.02, 0], ["CON-COOLANT", 0.018, 0], ["TOOL-INSERT", 0.12, 0], ["TOOL-DRILL", 0.05, 0], ["PKG-BOX", 0.05, 0]]
 };
 
-export function initializeErpSchema(database: DatabaseSync) {
-  database.exec(`
+export async function initializeErpSchema(database: Database) {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS erp_customers (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       customer_code TEXT NOT NULL UNIQUE,
@@ -332,101 +333,104 @@ export function initializeErpSchema(database: DatabaseSync) {
   `);
 }
 
-export function seedErpIfNeeded(database: DatabaseSync) {
-  const count = database.prepare("SELECT COUNT(*) AS count FROM erp_items").get() as { count: number };
+export async function seedErpIfNeeded(database: Database) {
+  const count = (await database.prepare("SELECT COUNT(*) AS count FROM erp_items").get()) as { count: number };
   if (count.count > 0) return;
 
   const now = new Date();
   const nowIso = now.toISOString();
-  seedCustomers(database, nowIso);
-  seedSuppliers(database, nowIso);
-  seedItems(database, nowIso);
-  seedWarehouses(database);
-  seedBoms(database, nowIso);
-  seedInventory(database, nowIso);
-  seedSalesOrders(database, now);
-  seedPurchaseOrders(database, now);
-  refreshInventoryReservations(database, nowIso);
-  seedMrp(database, now);
-  database
+  await seedCustomers(database, nowIso);
+  await seedSuppliers(database, nowIso);
+  await seedItems(database, nowIso);
+  await seedWarehouses(database);
+  await seedBoms(database, nowIso);
+  await seedInventory(database, nowIso);
+  await seedSalesOrders(database, now);
+  await seedPurchaseOrders(database, now);
+  await refreshInventoryReservations(database, nowIso);
+  await seedMrp(database, now);
+  await database
     .prepare("INSERT INTO erp_simulation_state(key, value_json, updated_at) VALUES ('last_erp_tick_at', ?, ?)")
     .run(JSON.stringify(Date.now()), nowIso);
 }
 
-export function getErpSnapshot(database: DatabaseSync): ErpSnapshot {
-  runErpSimulation(database);
+export async function getErpSnapshot(database: Database): Promise<ErpSnapshot> {
+  await runErpSimulation(database);
   const timestamp = new Date().toISOString();
   return {
     timestamp,
-    overview: overview(database),
-    customers: customersSnapshot(database),
-    suppliers: suppliersSnapshot(database),
-    items: itemsSnapshot(database),
-    bomLines: bomSnapshot(database),
-    salesOrders: salesOrdersSnapshot(database),
-    purchaseOrders: purchaseOrdersSnapshot(database),
-    inventory: inventorySnapshot(database),
-    movements: movementSnapshot(database),
-    mrp: mrpSnapshot(database),
-    arInvoices: arSnapshot(database),
-    apInvoices: apSnapshot(database),
-    margins: marginSnapshot(database),
-    aiAgents: getErpAiAgents(database),
-    aiDecisions: getErpAiDecisions(database),
+    overview: await overview(database),
+    customers: await customersSnapshot(database),
+    suppliers: await suppliersSnapshot(database),
+    items: await itemsSnapshot(database),
+    bomLines: await bomSnapshot(database),
+    salesOrders: await salesOrdersSnapshot(database),
+    purchaseOrders: await purchaseOrdersSnapshot(database),
+    inventory: await inventorySnapshot(database),
+    movements: await movementSnapshot(database),
+    mrp: await mrpSnapshot(database),
+    arInvoices: await arSnapshot(database),
+    apInvoices: await apSnapshot(database),
+    margins: await marginSnapshot(database),
+    aiAgents: await getErpAiAgents(database),
+    aiDecisions: await getErpAiDecisions(database),
     charts: {
-      salesTrend: salesTrend(database),
-      purchaseTrend: purchaseTrend(database),
-      cashTrend: cashTrend(database),
-      marginByProduct: marginByProduct(database),
-      inventoryRisk: inventoryRisk(database)
+      salesTrend: await salesTrend(database),
+      purchaseTrend: await purchaseTrend(database),
+      cashTrend: await cashTrend(database),
+      marginByProduct: await marginByProduct(database),
+      inventoryRisk: await inventoryRisk(database)
     }
   };
 }
 
-function runErpSimulation(database: DatabaseSync) {
+async function runErpSimulation(database: Database) {
+  if (!isSimulationEnabled("ERP")) return;
+
   const nowMs = Date.now();
-  const state = database.prepare("SELECT value_json FROM erp_simulation_state WHERE key = 'last_erp_tick_at'").get() as
+  const state = (await database.prepare("SELECT value_json FROM erp_simulation_state WHERE key = 'last_erp_tick_at'").get()) as
     | { value_json: string }
     | undefined;
   const lastTick = state ? Number(JSON.parse(state.value_json)) : nowMs;
-  if (nowMs - lastTick < 30_000) return;
+  const minIntervalMs = getSimulationIntervalMs("ERP");
+  if (nowMs - lastTick < minIntervalMs) return;
 
   const now = new Date();
   const nowIso = now.toISOString();
-  if (Math.random() < 0.65) createLiveSalesOrder(database, now);
-  if (Math.random() < 0.45) createLivePurchaseOrder(database, now);
-  advanceInvoices(database, now);
-  refreshInventoryReservations(database, nowIso);
-  seedMrp(database, now, true);
-  database
+  if (Math.random() < 0.65) await createLiveSalesOrder(database, now);
+  if (Math.random() < 0.45) await createLivePurchaseOrder(database, now);
+  await advanceInvoices(database, now);
+  await refreshInventoryReservations(database, nowIso);
+  await seedMrp(database, now, true);
+  await database
     .prepare(
       "INSERT INTO erp_simulation_state(key, value_json, updated_at) VALUES ('last_erp_tick_at', ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at"
     )
     .run(JSON.stringify(nowMs), nowIso);
 }
 
-function seedCustomers(database: DatabaseSync, nowIso: string) {
+async function seedCustomers(database: Database, nowIso: string) {
   const insert = database.prepare(
     "INSERT INTO erp_customers(customer_code, name, industry, region, credit_level, payment_terms, contact_name, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)"
   );
-  for (const row of customers) insert.run(...row, nowIso);
+  for (const row of customers) await insert.run(...row, nowIso);
 }
 
-function seedSuppliers(database: DatabaseSync, nowIso: string) {
+async function seedSuppliers(database: Database, nowIso: string) {
   const insert = database.prepare(
     "INSERT INTO erp_suppliers(supplier_code, name, category, region, rating, lead_time_days, payment_terms, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)"
   );
-  for (const row of suppliers) insert.run(...row, nowIso);
+  for (const row of suppliers) await insert.run(...row, nowIso);
 }
 
-function seedItems(database: DatabaseSync, nowIso: string) {
+async function seedItems(database: Database, nowIso: string) {
   const insert = database.prepare(
     "INSERT INTO erp_items(item_code, name, item_type, specification, unit, standard_cost, sale_price, safety_stock, reorder_point, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?)"
   );
-  for (const row of items) insert.run(row.code, row.name, row.type, row.spec, row.unit, row.cost, row.price, row.safety, row.reorder, nowIso);
+  for (const row of items) await insert.run(row.code, row.name, row.type, row.spec, row.unit, row.cost, row.price, row.safety, row.reorder, nowIso);
 }
 
-function seedWarehouses(database: DatabaseSync) {
+async function seedWarehouses(database: Database) {
   const rows = [
     ["WH-RAW", "原材料仓", "raw", "北区一号库"],
     ["WH-FG", "成品仓", "finished", "南区成品库"],
@@ -434,44 +438,44 @@ function seedWarehouses(database: DatabaseSync) {
     ["WH-WIP", "生产待转仓", "wip", "车间边线库"]
   ] as const;
   const insert = database.prepare("INSERT INTO erp_warehouses(warehouse_code, name, warehouse_type, location, status) VALUES (?, ?, ?, ?, 'active')");
-  for (const row of rows) insert.run(...row);
+  for (const row of rows) await insert.run(...row);
 }
 
-function seedBoms(database: DatabaseSync, nowIso: string) {
-  const itemIds = itemIdMap(database);
+async function seedBoms(database: Database, nowIso: string) {
+  const itemIds = await itemIdMap(database);
   const insertBom = database.prepare("INSERT INTO erp_boms(parent_item_id, bom_code, revision, status, created_at) VALUES (?, ?, 'A', 'active', ?)");
   const insertLine = database.prepare("INSERT INTO erp_bom_lines(bom_id, component_item_id, qty_per, scrap_rate) VALUES (?, ?, ?, ?)");
   for (const [parentCode, lines] of Object.entries(boms)) {
-    const parentId = itemIds.get(parentCode);
+    const parentId = await itemIds.get(parentCode);
     if (!parentId) continue;
-    const bomId = Number(insertBom.run(parentId, `BOM-${parentCode}`, nowIso).lastInsertRowid);
+    const bomId = Number((await insertBom.run(parentId, `BOM-${parentCode}`, nowIso)).lastInsertRowid);
     for (const [componentCode, qtyPer, scrapRate] of lines) {
-      const componentId = itemIds.get(componentCode);
-      if (componentId) insertLine.run(bomId, componentId, qtyPer, scrapRate);
+      const componentId = await itemIds.get(componentCode);
+      if (componentId) await insertLine.run(bomId, componentId, qtyPer, scrapRate);
     }
   }
 }
 
-function seedInventory(database: DatabaseSync, nowIso: string) {
-  const warehouses = warehouseIdMap(database);
+async function seedInventory(database: Database, nowIso: string) {
+  const warehouses = await warehouseIdMap(database);
   const insert = database.prepare("INSERT INTO erp_inventory_balances(item_id, warehouse_id, qty_on_hand, qty_reserved, qty_available, updated_at) VALUES (?, ?, ?, 0, ?, ?)");
   const movement = database.prepare("INSERT INTO erp_inventory_movements(movement_no, item_id, warehouse_id, movement_type, qty, reference_type, reference_no, moved_at, note) VALUES (?, ?, ?, 'adjustment_in', ?, 'initial', 'INIT', ?, '期初库存')");
-  const dbItems = database.prepare("SELECT id, item_code, item_type, safety_stock FROM erp_items ORDER BY id").all() as Array<{ id: number; item_code: string; item_type: string; safety_stock: number }>;
+  const dbItems = (await database.prepare("SELECT id, item_code, item_type, safety_stock FROM erp_items ORDER BY id").all()) as Array<{ id: number; item_code: string; item_type: string; safety_stock: number }>;
   for (const [index, row] of dbItems.entries()) {
-    const wh = row.item_type === "finished" ? warehouses.get("WH-FG") : row.item_type === "raw" ? warehouses.get("WH-RAW") : warehouses.get("WH-CONS");
+    const wh = row.item_type === "finished" ? await warehouses.get("WH-FG") : row.item_type === "raw" ? await warehouses.get("WH-RAW") : await warehouses.get("WH-CONS");
     if (!wh) continue;
     const factor = index % 7 === 0 ? 0.55 : index % 6 === 0 ? 7.2 : 1.5 + (index % 5) * 0.55;
     const qty = Math.round(row.safety_stock * factor);
-    insert.run(row.id, wh, qty, qty, nowIso);
-    movement.run(`MV-INIT-${String(index + 1).padStart(3, "0")}`, row.id, wh, qty, addDays(new Date(), -180).toISOString());
+    await insert.run(row.id, wh, qty, qty, nowIso);
+    await movement.run(`MV-INIT-${String(index + 1).padStart(3, "0")}`, row.id, wh, qty, addDays(new Date(), -180).toISOString());
   }
 }
 
-function seedSalesOrders(database: DatabaseSync, now: Date) {
+async function seedSalesOrders(database: Database, now: Date) {
   for (let i = 0; i < 120; i++) {
     const orderDate = addDays(now, -170 + i * 1.45);
     const requiredDate = addDays(orderDate, 12 + (i % 6) * 5);
-    createSalesOrder(database, {
+    await createSalesOrder(database, {
       no: `SO-${formatCompactDate(orderDate)}-${String(i + 1).padStart(4, "0")}`,
       customerId: (i % customers.length) + 1,
       orderDate,
@@ -482,9 +486,9 @@ function seedSalesOrders(database: DatabaseSync, now: Date) {
   }
 }
 
-function createLiveSalesOrder(database: DatabaseSync, now: Date) {
-  const seq = scalar(database, "SELECT COUNT(*) FROM erp_sales_orders") + 1;
-  createSalesOrder(database, {
+async function createLiveSalesOrder(database: Database, now: Date) {
+  const seq = await scalar(database, "SELECT COUNT(*) FROM erp_sales_orders") + 1;
+  await createSalesOrder(database, {
     no: `SO-LIVE-${formatCompactDate(now)}-${String(seq).padStart(4, "0")}`,
     customerId: (seq % customers.length) + 1,
     orderDate: now,
@@ -494,15 +498,15 @@ function createLiveSalesOrder(database: DatabaseSync, now: Date) {
   });
 }
 
-function createSalesOrder(database: DatabaseSync, input: { no: string; customerId: number; orderDate: Date; requiredDate: Date; seed: number; live: boolean }) {
-  const finished = database.prepare("SELECT id, sale_price, standard_cost FROM erp_items WHERE item_type = 'finished' ORDER BY id").all() as Array<{ id: number; sale_price: number; standard_cost: number }>;
+async function createSalesOrder(database: Database, input: { no: string; customerId: number; orderDate: Date; requiredDate: Date; seed: number; live: boolean }) {
+  const finished = (await database.prepare("SELECT id, sale_price, standard_cost FROM erp_items WHERE item_type = 'finished' ORDER BY id").all()) as Array<{ id: number; sale_price: number; standard_cost: number }>;
   const status = input.live ? "confirmed" : salesStatus(input.seed, input.requiredDate);
   const lineCount = (input.seed % 3) + 1;
   let total = 0;
   const orderId = Number(
-    database
+    (await database
       .prepare("INSERT OR IGNORE INTO erp_sales_orders(sales_order_no, customer_id, order_date, required_date, status, currency, total_amount, paid_amount, created_at) VALUES (?, ?, ?, ?, ?, 'CNY', 0, 0, ?)")
-      .run(input.no, input.customerId, input.orderDate.toISOString(), input.requiredDate.toISOString(), status, input.orderDate.toISOString()).lastInsertRowid
+      .run(input.no, input.customerId, input.orderDate.toISOString(), input.requiredDate.toISOString(), status, input.orderDate.toISOString())).lastInsertRowid
   );
   if (!orderId) return;
 
@@ -515,21 +519,21 @@ function createSalesOrder(database: DatabaseSync, input: { no: string; customerI
     const unitPrice = round(product.sale_price * (0.94 + ((input.seed + offset) % 7) * 0.025), 2);
     const amount = round(qty * unitPrice, 2);
     total += amount;
-    insertLine.run(orderId, product.id, qty, shipped, unitPrice, amount, shipped >= qty ? "shipped" : shipped > 0 ? "partially_shipped" : "open");
+    await insertLine.run(orderId, product.id, qty, shipped, unitPrice, amount, shipped >= qty ? "shipped" : shipped > 0 ? "partially_shipped" : "open");
     if (shipped > 0) {
-      createMovement(database, product.id, "WH-FG", "sales_shipment", -shipped, "sales_order", input.no, addDays(input.orderDate, 4 + offset).toISOString(), "销售发货");
-      createMargin(database, orderId, product.id, shipped, unitPrice, product.standard_cost, input.orderDate.toISOString());
+      await createMovement(database, product.id, "WH-FG", "sales_shipment", -shipped, "sales_order", input.no, addDays(input.orderDate, 4 + offset).toISOString(), "销售发货");
+      await createMargin(database, orderId, product.id, shipped, unitPrice, product.standard_cost, input.orderDate.toISOString());
     }
   }
   const paid = status === "closed" ? total : status === "shipped" ? total * 0.72 : status === "partially_shipped" ? total * 0.35 : 0;
-  database.prepare("UPDATE erp_sales_orders SET total_amount = ?, paid_amount = ? WHERE id = ?").run(round(total, 2), round(paid, 2), orderId);
-  if (status !== "cancelled") createArInvoice(database, orderId, input.customerId, input.no, total, paid, input.orderDate, status);
+  await database.prepare("UPDATE erp_sales_orders SET total_amount = ?, paid_amount = ? WHERE id = ?").run(round(total, 2), round(paid, 2), orderId);
+  if (status !== "cancelled") await createArInvoice(database, orderId, input.customerId, input.no, total, paid, input.orderDate, status);
 }
 
-function seedPurchaseOrders(database: DatabaseSync, now: Date) {
+async function seedPurchaseOrders(database: Database, now: Date) {
   for (let i = 0; i < 105; i++) {
     const orderDate = addDays(now, -168 + i * 1.6);
-    createPurchaseOrder(database, {
+    await createPurchaseOrder(database, {
       no: `PO-${formatCompactDate(orderDate)}-${String(i + 1).padStart(4, "0")}`,
       supplierId: (i % suppliers.length) + 1,
       orderDate,
@@ -540,9 +544,9 @@ function seedPurchaseOrders(database: DatabaseSync, now: Date) {
   }
 }
 
-function createLivePurchaseOrder(database: DatabaseSync, now: Date) {
-  const seq = scalar(database, "SELECT COUNT(*) FROM erp_purchase_orders") + 1;
-  createPurchaseOrder(database, {
+async function createLivePurchaseOrder(database: Database, now: Date) {
+  const seq = await scalar(database, "SELECT COUNT(*) FROM erp_purchase_orders") + 1;
+  await createPurchaseOrder(database, {
     no: `PO-LIVE-${formatCompactDate(now)}-${String(seq).padStart(4, "0")}`,
     supplierId: (seq % suppliers.length) + 1,
     orderDate: now,
@@ -552,15 +556,15 @@ function createLivePurchaseOrder(database: DatabaseSync, now: Date) {
   });
 }
 
-function createPurchaseOrder(database: DatabaseSync, input: { no: string; supplierId: number; orderDate: Date; expectedDate: Date; seed: number; live: boolean }) {
-  const purchasable = database.prepare("SELECT id, standard_cost, item_type FROM erp_items WHERE item_type != 'finished' ORDER BY id").all() as Array<{ id: number; standard_cost: number; item_type: string }>;
+async function createPurchaseOrder(database: Database, input: { no: string; supplierId: number; orderDate: Date; expectedDate: Date; seed: number; live: boolean }) {
+  const purchasable = (await database.prepare("SELECT id, standard_cost, item_type FROM erp_items WHERE item_type != 'finished' ORDER BY id").all()) as Array<{ id: number; standard_cost: number; item_type: string }>;
   const status = input.live ? "released" : purchaseStatus(input.seed, input.expectedDate);
   const lineCount = 1 + (input.seed % 3);
   let total = 0;
   const orderId = Number(
-    database
+    (await database
       .prepare("INSERT OR IGNORE INTO erp_purchase_orders(purchase_order_no, supplier_id, order_date, expected_date, status, currency, total_amount, paid_amount, created_at) VALUES (?, ?, ?, ?, ?, 'CNY', 0, 0, ?)")
-      .run(input.no, input.supplierId, input.orderDate.toISOString(), input.expectedDate.toISOString(), status, input.orderDate.toISOString()).lastInsertRowid
+      .run(input.no, input.supplierId, input.orderDate.toISOString(), input.expectedDate.toISOString(), status, input.orderDate.toISOString())).lastInsertRowid
   );
   if (!orderId) return;
 
@@ -573,50 +577,50 @@ function createPurchaseOrder(database: DatabaseSync, input: { no: string; suppli
     const unitPrice = round(material.standard_cost * (0.95 + ((input.seed + offset) % 8) * 0.018), 2);
     const amount = round(qty * unitPrice, 2);
     total += amount;
-    insertLine.run(orderId, material.id, qty, received, unitPrice, amount, received >= qty ? "received" : received > 0 ? "partially_received" : "open");
-    if (received > 0) createMovement(database, material.id, material.item_type === "raw" ? "WH-RAW" : "WH-CONS", "purchase_receipt", received, "purchase_order", input.no, input.expectedDate.toISOString(), "采购到货");
+    await insertLine.run(orderId, material.id, qty, received, unitPrice, amount, received >= qty ? "received" : received > 0 ? "partially_received" : "open");
+    if (received > 0) await createMovement(database, material.id, material.item_type === "raw" ? "WH-RAW" : "WH-CONS", "purchase_receipt", received, "purchase_order", input.no, input.expectedDate.toISOString(), "采购到货");
   }
   const paid = status === "closed" ? total : status === "received" ? total * 0.65 : status === "partially_received" ? total * 0.25 : 0;
-  database.prepare("UPDATE erp_purchase_orders SET total_amount = ?, paid_amount = ? WHERE id = ?").run(round(total, 2), round(paid, 2), orderId);
-  if (status !== "cancelled") createApInvoice(database, orderId, input.supplierId, input.no, total, paid, input.orderDate, status);
+  await database.prepare("UPDATE erp_purchase_orders SET total_amount = ?, paid_amount = ? WHERE id = ?").run(round(total, 2), round(paid, 2), orderId);
+  if (status !== "cancelled") await createApInvoice(database, orderId, input.supplierId, input.no, total, paid, input.orderDate, status);
 }
 
-function createArInvoice(database: DatabaseSync, orderId: number, customerId: number, orderNo: string, amount: number, paid: number, orderDate: Date, orderStatus: string) {
+async function createArInvoice(database: Database, orderId: number, customerId: number, orderNo: string, amount: number, paid: number, orderDate: Date, orderStatus: string) {
   const due = addDays(orderDate, 30 + (customerId % 3) * 15);
   const status = paid >= amount ? "paid" : Date.now() > due.getTime() && orderStatus !== "confirmed" ? "overdue" : paid > 0 ? "partial" : "open";
-  database
+  await database
     .prepare("INSERT OR IGNORE INTO erp_ar_invoices(invoice_no, sales_order_id, customer_id, invoice_date, due_date, amount, paid_amount, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
     .run(`AR-${orderNo.replace("SO-", "")}`, orderId, customerId, orderDate.toISOString(), due.toISOString(), round(amount, 2), round(paid, 2), status, orderDate.toISOString());
   if (paid > 0) {
-    database
+    await database
       .prepare("INSERT OR IGNORE INTO erp_payments(payment_no, payment_type, partner_type, partner_id, invoice_no, amount, paid_at, method, note) VALUES (?, 'receipt', 'customer', ?, ?, ?, ?, 'bank', '客户回款')")
       .run(`RC-${orderNo.replace("SO-", "")}`, customerId, `AR-${orderNo.replace("SO-", "")}`, round(paid, 2), addDays(orderDate, 18).toISOString());
   }
 }
 
-function createApInvoice(database: DatabaseSync, orderId: number, supplierId: number, orderNo: string, amount: number, paid: number, orderDate: Date, orderStatus: string) {
+async function createApInvoice(database: Database, orderId: number, supplierId: number, orderNo: string, amount: number, paid: number, orderDate: Date, orderStatus: string) {
   const due = addDays(orderDate, 30 + (supplierId % 3) * 15);
   const status = paid >= amount ? "paid" : Date.now() > due.getTime() && orderStatus !== "released" ? "overdue" : paid > 0 ? "partial" : "open";
-  database
+  await database
     .prepare("INSERT OR IGNORE INTO erp_ap_invoices(invoice_no, purchase_order_id, supplier_id, invoice_date, due_date, amount, paid_amount, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
     .run(`AP-${orderNo.replace("PO-", "")}`, orderId, supplierId, orderDate.toISOString(), due.toISOString(), round(amount, 2), round(paid, 2), status, orderDate.toISOString());
   if (paid > 0) {
-    database
+    await database
       .prepare("INSERT OR IGNORE INTO erp_payments(payment_no, payment_type, partner_type, partner_id, invoice_no, amount, paid_at, method, note) VALUES (?, 'payment', 'supplier', ?, ?, ?, ?, 'bank', '供应商付款')")
       .run(`PY-${orderNo.replace("PO-", "")}`, supplierId, `AP-${orderNo.replace("PO-", "")}`, round(paid, 2), addDays(orderDate, 22).toISOString());
   }
 }
 
-function seedMrp(database: DatabaseSync, now: Date, live = false) {
-  const runNo = `${live ? "MRP-LIVE" : "MRP"}-${formatCompactDate(now)}-${String(scalar(database, "SELECT COUNT(*) FROM erp_mrp_runs") + 1).padStart(3, "0")}`;
+async function seedMrp(database: Database, now: Date, live = false) {
+  const runNo = `${live ? "MRP-LIVE" : "MRP"}-${formatCompactDate(now)}-${String(await scalar(database, "SELECT COUNT(*) FROM erp_mrp_runs") + 1).padStart(3, "0")}`;
   const runId = Number(
-    database
+    (await database
       .prepare("INSERT OR IGNORE INTO erp_mrp_runs(run_no, run_at, demand_horizon_days, status, message) VALUES (?, ?, 45, 'completed', '根据未来销售需求、BOM、库存和在途采购生成建议')")
-      .run(runNo, now.toISOString()).lastInsertRowid
+      .run(runNo, now.toISOString())).lastInsertRowid
   );
   if (!runId) return;
 
-  const rows = database
+  const rows = (await database
     .prepare(
       `
       SELECT i.id, i.item_code, i.item_type, i.safety_stock, i.reorder_point,
@@ -631,50 +635,50 @@ function seedMrp(database: DatabaseSync, now: Date, live = false) {
       ORDER BY i.id
     `
     )
-    .all() as Array<{ id: number; item_code: string; item_type: string; safety_stock: number; reorder_point: number; on_hand: number; incoming: number }>;
+    .all()) as Array<{ id: number; item_code: string; item_type: string; safety_stock: number; reorder_point: number; on_hand: number; incoming: number }>;
   const insert = database.prepare("INSERT INTO erp_mrp_suggestions(run_id, item_id, demand_qty, on_hand_qty, incoming_qty, shortage_qty, suggested_order_qty, suggested_due_date, suggestion_type) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)");
   for (const [index, row] of rows.entries()) {
     const demand = row.item_type === "finished" ? 80 + (index % 4) * 35 : row.reorder_point * (0.75 + (index % 5) * 0.18);
     const shortage = Math.max(0, demand + row.safety_stock - row.on_hand - row.incoming);
     const suggested = shortage > 0 ? Math.ceil(shortage / 10) * 10 : 0;
     const type = suggested <= 0 ? "none" : row.item_type === "finished" || row.item_type === "semi" ? "produce" : "purchase";
-    insert.run(runId, row.id, round(demand, 1), round(row.on_hand, 1), round(row.incoming, 1), round(shortage, 1), suggested, addDays(now, 7 + (index % 6) * 3).toISOString(), type);
+    await insert.run(runId, row.id, round(demand, 1), round(row.on_hand, 1), round(row.incoming, 1), round(shortage, 1), suggested, addDays(now, 7 + (index % 6) * 3).toISOString(), type);
   }
 }
 
-function advanceInvoices(database: DatabaseSync, now: Date) {
+async function advanceInvoices(database: Database, now: Date) {
   const nowIso = now.toISOString();
-  database.prepare("UPDATE erp_ar_invoices SET status = 'overdue' WHERE status IN ('open', 'partial') AND due_date < ? AND paid_amount < amount").run(nowIso);
-  database.prepare("UPDATE erp_ap_invoices SET status = 'overdue' WHERE status IN ('open', 'partial') AND due_date < ? AND paid_amount < amount").run(nowIso);
+  await database.prepare("UPDATE erp_ar_invoices SET status = 'overdue' WHERE status IN ('open', 'partial') AND due_date < ? AND paid_amount < amount").run(nowIso);
+  await database.prepare("UPDATE erp_ap_invoices SET status = 'overdue' WHERE status IN ('open', 'partial') AND due_date < ? AND paid_amount < amount").run(nowIso);
 }
 
-function refreshInventoryReservations(database: DatabaseSync, nowIso: string) {
-  const balances = database.prepare("SELECT id, item_id, qty_on_hand FROM erp_inventory_balances").all() as Array<{ id: number; item_id: number; qty_on_hand: number }>;
+async function refreshInventoryReservations(database: Database, nowIso: string) {
+  const balances = (await database.prepare("SELECT id, item_id, qty_on_hand FROM erp_inventory_balances").all()) as Array<{ id: number; item_id: number; qty_on_hand: number }>;
   const update = database.prepare("UPDATE erp_inventory_balances SET qty_reserved = ?, qty_available = ?, updated_at = ? WHERE id = ?");
   for (const balance of balances) {
-    const reserved = (database
+    const reserved = ((await database
       .prepare(
         "SELECT COALESCE(SUM(qty_ordered - qty_shipped), 0) AS qty FROM erp_sales_order_lines WHERE item_id = ? AND status IN ('open', 'partially_shipped')"
       )
-      .get(balance.item_id) as { qty: number }).qty;
-    update.run(round(reserved, 1), round(balance.qty_on_hand - reserved, 1), nowIso, balance.id);
+      .get(balance.item_id)) as { qty: number }).qty;
+    await update.run(round(reserved, 1), round(balance.qty_on_hand - reserved, 1), nowIso, balance.id);
   }
 }
 
-function overview(database: DatabaseSync) {
-  const sales = scalarSum(database, "SELECT COALESCE(SUM(total_amount), 0) FROM erp_sales_orders WHERE order_date > datetime('now', 'start of month')");
-  const purchase = scalarSum(database, "SELECT COALESCE(SUM(total_amount), 0) FROM erp_purchase_orders WHERE order_date > datetime('now', 'start of month')");
-  const activeSales = scalar(database, "SELECT COUNT(*) FROM erp_sales_orders WHERE status IN ('confirmed', 'partially_shipped', 'overdue')");
-  const activePurchase = scalar(database, "SELECT COUNT(*) FROM erp_purchase_orders WHERE status IN ('released', 'partially_received', 'overdue')");
-  const low = stockCount(database, "low");
-  const shortage = stockCount(database, "shortage");
-  const excess = stockCount(database, "excess");
-  const itemCount = scalar(database, "SELECT COUNT(*) FROM erp_items");
-  const ar = scalarSum(database, "SELECT COALESCE(SUM(amount - paid_amount), 0) FROM erp_ar_invoices WHERE status IN ('open', 'partial', 'overdue')");
-  const overdueAr = scalarSum(database, "SELECT COALESCE(SUM(amount - paid_amount), 0) FROM erp_ar_invoices WHERE status = 'overdue'");
-  const ap = scalarSum(database, "SELECT COALESCE(SUM(amount - paid_amount), 0) FROM erp_ap_invoices WHERE status IN ('open', 'partial', 'overdue')");
-  const overdueAp = scalarSum(database, "SELECT COALESCE(SUM(amount - paid_amount), 0) FROM erp_ap_invoices WHERE status = 'overdue'");
-  const margin = database.prepare("SELECT SUM(gross_margin) AS margin, SUM(revenue) AS revenue FROM erp_margin_snapshots").get() as { margin: number; revenue: number };
+async function overview(database: Database) {
+  const sales = await scalarSum(database, "SELECT COALESCE(SUM(total_amount), 0) FROM erp_sales_orders WHERE order_date > datetime('now', 'start of month')");
+  const purchase = await scalarSum(database, "SELECT COALESCE(SUM(total_amount), 0) FROM erp_purchase_orders WHERE order_date > datetime('now', 'start of month')");
+  const activeSales = await scalar(database, "SELECT COUNT(*) FROM erp_sales_orders WHERE status IN ('confirmed', 'partially_shipped', 'overdue')");
+  const activePurchase = await scalar(database, "SELECT COUNT(*) FROM erp_purchase_orders WHERE status IN ('released', 'partially_received', 'overdue')");
+  const low = await stockCount(database, "low");
+  const shortage = await stockCount(database, "shortage");
+  const excess = await stockCount(database, "excess");
+  const itemCount = await scalar(database, "SELECT COUNT(*) FROM erp_items");
+  const ar = await scalarSum(database, "SELECT COALESCE(SUM(amount - paid_amount), 0) FROM erp_ar_invoices WHERE status IN ('open', 'partial', 'overdue')");
+  const overdueAr = await scalarSum(database, "SELECT COALESCE(SUM(amount - paid_amount), 0) FROM erp_ar_invoices WHERE status = 'overdue'");
+  const ap = await scalarSum(database, "SELECT COALESCE(SUM(amount - paid_amount), 0) FROM erp_ap_invoices WHERE status IN ('open', 'partial', 'overdue')");
+  const overdueAp = await scalarSum(database, "SELECT COALESCE(SUM(amount - paid_amount), 0) FROM erp_ap_invoices WHERE status = 'overdue'");
+  const margin = (await database.prepare("SELECT SUM(gross_margin) AS margin, SUM(revenue) AS revenue FROM erp_margin_snapshots").get()) as { margin: number; revenue: number };
   return {
     monthSalesAmount: round(sales, 0),
     monthPurchaseAmount: round(purchase, 0),
@@ -691,8 +695,8 @@ function overview(database: DatabaseSync) {
   };
 }
 
-function customersSnapshot(database: DatabaseSync) {
-  return database.prepare(`
+async function customersSnapshot(database: Database) {
+  return (await database.prepare(`
     SELECT c.*,
       COALESCE(SUM(so.total_amount), 0) AS sales_amount,
       COALESCE((SELECT SUM(amount - paid_amount) FROM erp_ar_invoices ar WHERE ar.customer_id = c.id AND ar.status IN ('open', 'partial', 'overdue')), 0) AS ar_balance,
@@ -702,11 +706,11 @@ function customersSnapshot(database: DatabaseSync) {
     GROUP BY c.id
     ORDER BY overdue_amount DESC, sales_amount DESC
     LIMIT 40
-  `).all() as ErpCustomer[];
+  `).all()) as ErpCustomer[];
 }
 
-function suppliersSnapshot(database: DatabaseSync) {
-  return database.prepare(`
+async function suppliersSnapshot(database: Database) {
+  return (await database.prepare(`
     SELECT s.*,
       COALESCE(SUM(po.total_amount), 0) AS purchase_amount,
       COALESCE((SELECT SUM(amount - paid_amount) FROM erp_ap_invoices ap WHERE ap.supplier_id = s.id AND ap.status IN ('open', 'partial', 'overdue')), 0) AS ap_balance,
@@ -716,11 +720,11 @@ function suppliersSnapshot(database: DatabaseSync) {
     GROUP BY s.id
     ORDER BY overdue_orders DESC, purchase_amount DESC
     LIMIT 40
-  `).all() as ErpSupplier[];
+  `).all()) as ErpSupplier[];
 }
 
-function itemsSnapshot(database: DatabaseSync) {
-  return database.prepare(`
+async function itemsSnapshot(database: Database) {
+  return (await database.prepare(`
     SELECT i.*,
       COALESCE(SUM(b.qty_on_hand), 0) AS qty_on_hand,
       COALESCE(SUM(b.qty_available), 0) AS qty_available,
@@ -734,11 +738,11 @@ function itemsSnapshot(database: DatabaseSync) {
     LEFT JOIN erp_inventory_balances b ON b.item_id = i.id
     GROUP BY i.id
     ORDER BY CASE stock_status WHEN 'shortage' THEN 1 WHEN 'low' THEN 2 WHEN 'excess' THEN 3 ELSE 4 END, i.item_code
-  `).all() as ErpItem[];
+  `).all()) as ErpItem[];
 }
 
-function bomSnapshot(database: DatabaseSync) {
-  return database.prepare(`
+async function bomSnapshot(database: Database) {
+  return (await database.prepare(`
     SELECT bl.id, b.bom_code, parent.name AS parent_item, component.name AS component_item,
       component.item_code AS component_code, bl.qty_per, bl.scrap_rate
     FROM erp_bom_lines bl
@@ -746,11 +750,11 @@ function bomSnapshot(database: DatabaseSync) {
     JOIN erp_items parent ON parent.id = b.parent_item_id
     JOIN erp_items component ON component.id = bl.component_item_id
     ORDER BY b.bom_code, bl.id
-  `).all() as ErpBomLine[];
+  `).all()) as ErpBomLine[];
 }
 
-function salesOrdersSnapshot(database: DatabaseSync) {
-  return database.prepare(`
+async function salesOrdersSnapshot(database: Database) {
+  return (await database.prepare(`
     SELECT so.*, c.name AS customer_name, COUNT(sol.id) AS line_count,
       SUM(sol.qty_ordered) AS ordered_qty, SUM(sol.qty_shipped) AS shipped_qty,
       ROUND(SUM(sol.qty_shipped) * 100.0 / NULLIF(SUM(sol.qty_ordered), 0), 1) AS fulfillment_rate
@@ -760,11 +764,11 @@ function salesOrdersSnapshot(database: DatabaseSync) {
     GROUP BY so.id
     ORDER BY CASE so.status WHEN 'overdue' THEN 1 WHEN 'confirmed' THEN 2 WHEN 'partially_shipped' THEN 3 ELSE 4 END, so.order_date DESC
     LIMIT 80
-  `).all() as ErpSalesOrder[];
+  `).all()) as ErpSalesOrder[];
 }
 
-function purchaseOrdersSnapshot(database: DatabaseSync) {
-  return database.prepare(`
+async function purchaseOrdersSnapshot(database: Database) {
+  return (await database.prepare(`
     SELECT po.*, s.name AS supplier_name, COUNT(pol.id) AS line_count,
       SUM(pol.qty_ordered) AS ordered_qty, SUM(pol.qty_received) AS received_qty,
       ROUND(SUM(pol.qty_received) * 100.0 / NULLIF(SUM(pol.qty_ordered), 0), 1) AS receipt_rate
@@ -774,11 +778,11 @@ function purchaseOrdersSnapshot(database: DatabaseSync) {
     GROUP BY po.id
     ORDER BY CASE po.status WHEN 'overdue' THEN 1 WHEN 'released' THEN 2 WHEN 'partially_received' THEN 3 ELSE 4 END, po.order_date DESC
     LIMIT 80
-  `).all() as ErpPurchaseOrder[];
+  `).all()) as ErpPurchaseOrder[];
 }
 
-function inventorySnapshot(database: DatabaseSync) {
-  return database.prepare(`
+async function inventorySnapshot(database: Database) {
+  return (await database.prepare(`
     SELECT b.*, i.item_code, i.name AS item_name, i.item_type, i.safety_stock, i.reorder_point, w.name AS warehouse_name,
       CASE
         WHEN b.qty_available < 0 THEN 'shortage'
@@ -791,86 +795,86 @@ function inventorySnapshot(database: DatabaseSync) {
     JOIN erp_warehouses w ON w.id = b.warehouse_id
     ORDER BY CASE stock_status WHEN 'shortage' THEN 1 WHEN 'low' THEN 2 WHEN 'excess' THEN 3 ELSE 4 END, i.item_code
     LIMIT 100
-  `).all() as ErpInventoryBalance[];
+  `).all()) as ErpInventoryBalance[];
 }
 
-function movementSnapshot(database: DatabaseSync) {
-  return database.prepare(`
+async function movementSnapshot(database: Database) {
+  return (await database.prepare(`
     SELECT m.*, i.name AS item_name, w.name AS warehouse_name
     FROM erp_inventory_movements m
     JOIN erp_items i ON i.id = m.item_id
     JOIN erp_warehouses w ON w.id = m.warehouse_id
     ORDER BY m.moved_at DESC
     LIMIT 80
-  `).all() as ErpInventoryMovement[];
+  `).all()) as ErpInventoryMovement[];
 }
 
-function mrpSnapshot(database: DatabaseSync) {
-  return database.prepare(`
+async function mrpSnapshot(database: Database) {
+  return (await database.prepare(`
     SELECT ms.*, r.run_no, i.item_code, i.name AS item_name, i.item_type
     FROM erp_mrp_suggestions ms
     JOIN erp_mrp_runs r ON r.id = ms.run_id
     JOIN erp_items i ON i.id = ms.item_id
     WHERE r.id = (SELECT MAX(id) FROM erp_mrp_runs)
     ORDER BY ms.shortage_qty DESC, ms.suggested_order_qty DESC
-  `).all() as ErpMrpSuggestion[];
+  `).all()) as ErpMrpSuggestion[];
 }
 
-function arSnapshot(database: DatabaseSync) {
-  return database.prepare(`
+async function arSnapshot(database: Database) {
+  return (await database.prepare(`
     SELECT ar.*, so.sales_order_no, c.name AS customer_name, ar.amount - ar.paid_amount AS balance
     FROM erp_ar_invoices ar
     JOIN erp_sales_orders so ON so.id = ar.sales_order_id
     JOIN erp_customers c ON c.id = ar.customer_id
     ORDER BY CASE ar.status WHEN 'overdue' THEN 1 WHEN 'open' THEN 2 WHEN 'partial' THEN 3 ELSE 4 END, ar.due_date
     LIMIT 80
-  `).all() as ErpArInvoice[];
+  `).all()) as ErpArInvoice[];
 }
 
-function apSnapshot(database: DatabaseSync) {
-  return database.prepare(`
+async function apSnapshot(database: Database) {
+  return (await database.prepare(`
     SELECT ap.*, po.purchase_order_no, s.name AS supplier_name, ap.amount - ap.paid_amount AS balance
     FROM erp_ap_invoices ap
     JOIN erp_purchase_orders po ON po.id = ap.purchase_order_id
     JOIN erp_suppliers s ON s.id = ap.supplier_id
     ORDER BY CASE ap.status WHEN 'overdue' THEN 1 WHEN 'open' THEN 2 WHEN 'partial' THEN 3 ELSE 4 END, ap.due_date
     LIMIT 80
-  `).all() as ErpApInvoice[];
+  `).all()) as ErpApInvoice[];
 }
 
-function marginSnapshot(database: DatabaseSync) {
-  return database.prepare(`
+async function marginSnapshot(database: Database) {
+  return (await database.prepare(`
     SELECT ms.*, so.sales_order_no, i.name AS item_name
     FROM erp_margin_snapshots ms
     JOIN erp_sales_orders so ON so.id = ms.sales_order_id
     JOIN erp_items i ON i.id = ms.item_id
     ORDER BY ms.gross_margin_rate ASC, ms.snapshot_at DESC
     LIMIT 80
-  `).all() as ErpMarginSnapshot[];
+  `).all()) as ErpMarginSnapshot[];
 }
 
-function salesTrend(database: DatabaseSync) {
-  return database.prepare(`
+async function salesTrend(database: Database) {
+  return (await database.prepare(`
     SELECT strftime('%m-%d', order_date) AS day, ROUND(SUM(total_amount), 0) AS amount
     FROM erp_sales_orders
     WHERE order_date > datetime('now', '-29 days')
     GROUP BY day
     ORDER BY MIN(order_date)
-  `).all() as Array<{ day: string; amount: number }>;
+  `).all()) as Array<{ day: string; amount: number }>;
 }
 
-function purchaseTrend(database: DatabaseSync) {
-  return database.prepare(`
+async function purchaseTrend(database: Database) {
+  return (await database.prepare(`
     SELECT strftime('%m-%d', order_date) AS day, ROUND(SUM(total_amount), 0) AS amount
     FROM erp_purchase_orders
     WHERE order_date > datetime('now', '-29 days')
     GROUP BY day
     ORDER BY MIN(order_date)
-  `).all() as Array<{ day: string; amount: number }>;
+  `).all()) as Array<{ day: string; amount: number }>;
 }
 
-function cashTrend(database: DatabaseSync) {
-  return database.prepare(`
+async function cashTrend(database: Database) {
+  return (await database.prepare(`
     SELECT day, SUM(receipts) AS receipts, SUM(payments) AS payments
     FROM (
       SELECT strftime('%m-%d', paid_at) AS day,
@@ -882,22 +886,22 @@ function cashTrend(database: DatabaseSync) {
     )
     GROUP BY day
     ORDER BY MIN(paid_at)
-  `).all() as Array<{ day: string; receipts: number; payments: number }>;
+  `).all()) as Array<{ day: string; receipts: number; payments: number }>;
 }
 
-function marginByProduct(database: DatabaseSync) {
-  return database.prepare(`
+async function marginByProduct(database: Database) {
+  return (await database.prepare(`
     SELECT i.name AS product, ROUND(SUM(ms.gross_margin) * 100.0 / NULLIF(SUM(ms.revenue), 0), 1) AS margin_rate,
       ROUND(SUM(ms.revenue), 0) AS revenue
     FROM erp_margin_snapshots ms
     JOIN erp_items i ON i.id = ms.item_id
     GROUP BY i.id
     ORDER BY margin_rate ASC
-  `).all() as Array<{ product: string; margin_rate: number; revenue: number }>;
+  `).all()) as Array<{ product: string; margin_rate: number; revenue: number }>;
 }
 
-function inventoryRisk(database: DatabaseSync) {
-  return database.prepare(`
+async function inventoryRisk(database: Database) {
+  return (await database.prepare(`
     SELECT stock_status AS status, COUNT(*) AS count
     FROM (
       SELECT CASE
@@ -910,42 +914,42 @@ function inventoryRisk(database: DatabaseSync) {
       JOIN erp_items i ON i.id = b.item_id
     )
     GROUP BY stock_status
-  `).all() as Array<{ status: string; count: number }>;
+  `).all()) as Array<{ status: string; count: number }>;
 }
 
-function createMovement(database: DatabaseSync, itemId: number, warehouseCode: string, type: string, qty: number, refType: string, refNo: string, movedAt: string, note: string) {
-  const warehouseId = (database.prepare("SELECT id FROM erp_warehouses WHERE warehouse_code = ?").get(warehouseCode) as { id: number } | undefined)?.id;
+async function createMovement(database: Database, itemId: number, warehouseCode: string, type: string, qty: number, refType: string, refNo: string, movedAt: string, note: string) {
+  const warehouseId = ((await database.prepare("SELECT id FROM erp_warehouses WHERE warehouse_code = ?").get(warehouseCode)) as { id: number } | undefined)?.id;
   if (!warehouseId) return;
   const movementNo = `MV-${formatCompactDate(new Date(movedAt))}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-  database
+  await database
     .prepare("INSERT OR IGNORE INTO erp_inventory_movements(movement_no, item_id, warehouse_id, movement_type, qty, reference_type, reference_no, moved_at, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
     .run(movementNo, itemId, warehouseId, type, qty, refType, refNo, movedAt, note);
-  const existing = database.prepare("SELECT id, qty_on_hand, qty_reserved FROM erp_inventory_balances WHERE item_id = ? AND warehouse_id = ?").get(itemId, warehouseId) as
+  const existing = (await database.prepare("SELECT id, qty_on_hand, qty_reserved FROM erp_inventory_balances WHERE item_id = ? AND warehouse_id = ?").get(itemId, warehouseId)) as
     | { id: number; qty_on_hand: number; qty_reserved: number }
     | undefined;
   if (existing) {
     const onHand = round(existing.qty_on_hand + qty, 1);
-    database.prepare("UPDATE erp_inventory_balances SET qty_on_hand = ?, qty_available = ?, updated_at = ? WHERE id = ?").run(onHand, round(onHand - existing.qty_reserved, 1), movedAt, existing.id);
+    await database.prepare("UPDATE erp_inventory_balances SET qty_on_hand = ?, qty_available = ?, updated_at = ? WHERE id = ?").run(onHand, round(onHand - existing.qty_reserved, 1), movedAt, existing.id);
   } else {
-    database.prepare("INSERT INTO erp_inventory_balances(item_id, warehouse_id, qty_on_hand, qty_reserved, qty_available, updated_at) VALUES (?, ?, ?, 0, ?, ?)").run(itemId, warehouseId, qty, qty, movedAt);
+    await database.prepare("INSERT INTO erp_inventory_balances(item_id, warehouse_id, qty_on_hand, qty_reserved, qty_available, updated_at) VALUES (?, ?, ?, 0, ?, ?)").run(itemId, warehouseId, qty, qty, movedAt);
   }
 }
 
-function createMargin(database: DatabaseSync, orderId: number, itemId: number, shippedQty: number, unitPrice: number, standardCost: number, date: string) {
+async function createMargin(database: Database, orderId: number, itemId: number, shippedQty: number, unitPrice: number, standardCost: number, date: string) {
   const revenue = round(shippedQty * unitPrice, 2);
   const cost = round(shippedQty * standardCost, 2);
   const margin = round(revenue - cost, 2);
-  database
+  await database
     .prepare("INSERT INTO erp_margin_snapshots(sales_order_id, item_id, revenue, standard_cost, gross_margin, gross_margin_rate, snapshot_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
     .run(orderId, itemId, revenue, cost, margin, revenue ? round((margin / revenue) * 100, 1) : 0, date);
 }
 
-function itemIdMap(database: DatabaseSync) {
-  return new Map((database.prepare("SELECT id, item_code FROM erp_items").all() as Array<{ id: number; item_code: string }>).map((row) => [row.item_code, row.id]));
+async function itemIdMap(database: Database) {
+  return new Map(((await database.prepare("SELECT id, item_code FROM erp_items").all()) as Array<{ id: number; item_code: string }>).map((row) => [row.item_code, row.id]));
 }
 
-function warehouseIdMap(database: DatabaseSync) {
-  return new Map((database.prepare("SELECT id, warehouse_code FROM erp_warehouses").all() as Array<{ id: number; warehouse_code: string }>).map((row) => [row.warehouse_code, row.id]));
+async function warehouseIdMap(database: Database) {
+  return new Map(((await database.prepare("SELECT id, warehouse_code FROM erp_warehouses").all()) as Array<{ id: number; warehouse_code: string }>).map((row) => [row.warehouse_code, row.id]));
 }
 
 function item(code: string, name: string, type: ItemSeed["type"], spec: string, unit: string, cost: number, price: number, safety: number, reorder: number): ItemSeed {
@@ -970,9 +974,9 @@ function purchaseStatus(seed: number, expectedDate: Date) {
   return "received";
 }
 
-function stockCount(database: DatabaseSync, status: string) {
+async function stockCount(database: Database, status: string) {
   return (
-    database
+    (await database
       .prepare(
         `
         SELECT COUNT(*) AS count FROM (
@@ -988,17 +992,17 @@ function stockCount(database: DatabaseSync, status: string) {
         ) WHERE stock_status = ?
       `
       )
-      .get(status) as { count: number }
+      .get(status)) as { count: number }
   ).count;
 }
 
-function scalar(database: DatabaseSync, sql: string) {
-  const row = database.prepare(sql).get() as { "COUNT(*)": number } | undefined;
+async function scalar(database: Database, sql: string) {
+  const row = (await database.prepare(sql).get()) as { "COUNT(*)": number } | undefined;
   return Number(row?.["COUNT(*)"] ?? 0);
 }
 
-function scalarSum(database: DatabaseSync, sql: string) {
-  const row = database.prepare(sql).get() as Record<string, number> | undefined;
+async function scalarSum(database: Database, sql: string) {
+  const row = (await database.prepare(sql).get()) as Record<string, number> | undefined;
   return Number(Object.values(row ?? { value: 0 })[0] ?? 0);
 }
 

@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { DatabaseSync } from "node:sqlite";
+import type { Database } from "@/lib/database";
 import { db } from "@/lib/db";
 import { getMesSnapshot } from "@/lib/mes-simulation";
 import { chatCompletion, chatCompletionJson, hasModelService } from "@/lib/model-client";
@@ -84,7 +84,7 @@ async function streamModelReport(query: string, controller: ReadableStreamDefaul
 
   if (assistant.tool_calls?.length) {
     for (const toolCall of assistant.tool_calls) {
-      const result = executeTool(toolCall);
+      const result = await executeTool(toolCall);
       messages.push({
         role: "tool",
         tool_call_id: toolCall.id,
@@ -137,24 +137,24 @@ async function streamModelReport(query: string, controller: ReadableStreamDefaul
 }
 
 async function callModel(payload: Record<string, unknown>) {
-  return chatCompletionJson(payload as { messages: unknown[] }, "report", MODEL_TOOL_TIMEOUT_MS);
+  return await chatCompletionJson(payload as { messages: unknown[] }, "report", MODEL_TOOL_TIMEOUT_MS);
 }
 
 async function streamLocalReport(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
-  const database = db();
-  getMesSnapshot(database);
+  const database = await db();
+  await getMesSnapshot(database);
   const normalized = query.toLowerCase();
   const chunks = normalized.includes("质量") || normalized.includes("不良") || normalized.includes("缺陷") || normalized.includes("合格率")
-    ? formatQualitySummary(getQualitySummary(database, { timeRange: "last_30_days", groupBy: "operation" }), true)
+    ? formatQualitySummary(await getQualitySummary(database, { timeRange: "last_30_days", groupBy: "operation" }), true)
     : normalized.includes("报工") || normalized.includes("产量") || normalized.includes("完成")
-      ? formatProductionSummary(getProductionReportSummary(database, { timeRange: "last_30_days", groupBy: "day" }), true)
+      ? formatProductionSummary(await getProductionReportSummary(database, { timeRange: "last_30_days", groupBy: "day" }), true)
       : normalized.includes("排产") || normalized.includes("工位")
-        ? formatScheduleSummary(getScheduleSummary(database, { timeRange: "last_7_days", groupBy: "equipment" }), true)
+        ? formatScheduleSummary(await getScheduleSummary(database, { timeRange: "last_7_days", groupBy: "equipment" }), true)
         : normalized.includes("批次") || normalized.includes("追溯")
-          ? formatTraceability(getTraceabilityDetails(database, { limit: 30 }), true)
+          ? formatTraceability(await getTraceabilityDetails(database, { limit: 30 }), true)
           : normalized.includes("异常")
-            ? formatExecutionEvents(getExecutionEvents(database, { timeRange: "last_30_days", status: "all", limit: 30 }), true)
-            : formatTaskProgress(getTaskProgress(database, { timeRange: "last_30_days" }), true);
+            ? formatExecutionEvents(await getExecutionEvents(database, { timeRange: "last_30_days", status: "all", limit: 30 }), true)
+            : formatTaskProgress(await getTaskProgress(database, { timeRange: "last_30_days" }), true);
 
   for (const chunk of chunks) {
     controller.enqueue(encoder.encode(chunk));
@@ -286,47 +286,47 @@ function toolSchemas() {
   ];
 }
 
-function executeTool(toolCall: ToolCall) {
+async function executeTool(toolCall: ToolCall) {
   const args = parseArgs(toolCall.function.arguments);
-  const database = db();
-  getMesSnapshot(database);
+  const database = await db();
+  await getMesSnapshot(database);
 
   switch (toolCall.function.name) {
     case "get_task_progress":
-      return getTaskProgress(database, {
+      return await getTaskProgress(database, {
         timeRange: stringArg(args.timeRange, "last_30_days"),
         status: stringArg(args.status, "all")
       });
     case "get_work_order_status":
-      return getWorkOrderStatus(database, {
+      return await getWorkOrderStatus(database, {
         status: stringArg(args.status, "all"),
         limit: numberArg(args.limit, 40)
       });
     case "get_operation_execution_summary":
-      return getOperationExecutionSummary(database, { groupBy: stringArg(args.groupBy, "operation") });
+      return await getOperationExecutionSummary(database, { groupBy: stringArg(args.groupBy, "operation") });
     case "get_production_report_summary":
-      return getProductionReportSummary(database, {
+      return await getProductionReportSummary(database, {
         timeRange: stringArg(args.timeRange, "last_30_days"),
         groupBy: stringArg(args.groupBy, "day")
       });
     case "get_quality_summary":
-      return getQualitySummary(database, {
+      return await getQualitySummary(database, {
         timeRange: stringArg(args.timeRange, "last_30_days"),
         groupBy: stringArg(args.groupBy, "operation")
       });
     case "get_traceability_details":
-      return getTraceabilityDetails(database, {
+      return await getTraceabilityDetails(database, {
         lotNo: typeof args.lotNo === "string" ? args.lotNo : undefined,
         workOrderNo: typeof args.workOrderNo === "string" ? args.workOrderNo : undefined,
         limit: numberArg(args.limit, 40)
       });
     case "get_schedule_summary":
-      return getScheduleSummary(database, {
+      return await getScheduleSummary(database, {
         timeRange: stringArg(args.timeRange, "last_7_days"),
         groupBy: stringArg(args.groupBy, "equipment")
       });
     case "get_execution_events":
-      return getExecutionEvents(database, {
+      return await getExecutionEvents(database, {
         timeRange: stringArg(args.timeRange, "last_30_days"),
         status: stringArg(args.status, "all"),
         limit: numberArg(args.limit, 40)
@@ -336,13 +336,13 @@ function executeTool(toolCall: ToolCall) {
   }
 }
 
-function getTaskProgress(database: DatabaseSync, options: { timeRange: string; status?: string }) {
+async function getTaskProgress(database: Database, options: { timeRange: string; status?: string }) {
   const where = timeWhere(options.timeRange, "t.planned_start_at");
   const params = [...where.params];
   const statusSql = options.status && options.status !== "all" ? `${where.sql ? " AND" : "WHERE"} t.status = ?` : "";
   if (options.status && options.status !== "all") params.push(options.status);
 
-  const rows = database
+  const rows = await database
     .prepare(
       `
       SELECT t.task_no, p.name AS product_name, t.priority, t.status,
@@ -365,10 +365,10 @@ function getTaskProgress(database: DatabaseSync, options: { timeRange: string; s
   return { reportType: "task_progress", timeRange: options.timeRange, status: options.status ?? "all", rows };
 }
 
-function getWorkOrderStatus(database: DatabaseSync, options: { status?: string; limit: number }) {
+async function getWorkOrderStatus(database: Database, options: { status?: string; limit: number }) {
   const statusSql = options.status && options.status !== "all" ? "WHERE w.status = ?" : "";
   const params = options.status && options.status !== "all" ? [options.status] : [];
-  const rows = database
+  const rows = await database
     .prepare(
       `
       SELECT w.work_order_no, t.task_no, p.name AS product_name, w.status,
@@ -389,14 +389,14 @@ function getWorkOrderStatus(database: DatabaseSync, options: { status?: string; 
   return { reportType: "work_order_status", status: options.status ?? "all", rows };
 }
 
-function getOperationExecutionSummary(database: DatabaseSync, options: { groupBy: string }) {
+async function getOperationExecutionSummary(database: Database, options: { groupBy: string }) {
   const groupExpr =
     options.groupBy === "equipment"
       ? "e.equipment_label"
       : options.groupBy === "status"
         ? "e.status"
         : "o.name";
-  const rows = database
+  const rows = await database
     .prepare(
       `
       SELECT ${groupExpr} AS label,
@@ -417,7 +417,7 @@ function getOperationExecutionSummary(database: DatabaseSync, options: { groupBy
   return { reportType: "operation_execution_summary", groupBy: options.groupBy, rows };
 }
 
-function getProductionReportSummary(database: DatabaseSync, options: { timeRange: string; groupBy: string }) {
+async function getProductionReportSummary(database: Database, options: { timeRange: string; groupBy: string }) {
   const where = timeWhere(options.timeRange, "r.reported_at");
   const groupExpr =
     options.groupBy === "product"
@@ -425,7 +425,7 @@ function getProductionReportSummary(database: DatabaseSync, options: { timeRange
       : options.groupBy === "operation"
         ? "o.name"
         : "strftime('%Y-%m-%d', r.reported_at)";
-  const rows = database
+  const rows = await database
     .prepare(
       `
       SELECT ${groupExpr} AS label,
@@ -448,7 +448,7 @@ function getProductionReportSummary(database: DatabaseSync, options: { timeRange
   return { reportType: "production_report_summary", timeRange: options.timeRange, groupBy: options.groupBy, rows };
 }
 
-function getQualitySummary(database: DatabaseSync, options: { timeRange: string; groupBy: string }) {
+async function getQualitySummary(database: Database, options: { timeRange: string; groupBy: string }) {
   const where = timeWhere(options.timeRange, "q.inspected_at");
   const groupExpr =
     options.groupBy === "product"
@@ -458,7 +458,7 @@ function getQualitySummary(database: DatabaseSync, options: { timeRange: string;
         : options.groupBy === "result"
           ? "q.result"
           : "o.name";
-  const rows = database
+  const rows = await database
     .prepare(
       `
       SELECT ${groupExpr} AS label,
@@ -483,7 +483,7 @@ function getQualitySummary(database: DatabaseSync, options: { timeRange: string;
   return { reportType: "quality_summary", timeRange: options.timeRange, groupBy: options.groupBy, rows };
 }
 
-function getTraceabilityDetails(database: DatabaseSync, options: { lotNo?: string; workOrderNo?: string; limit: number }) {
+async function getTraceabilityDetails(database: Database, options: { lotNo?: string; workOrderNo?: string; limit: number }) {
   const params: Array<string | number> = [];
   const filters: string[] = [];
   if (options.lotNo) {
@@ -495,7 +495,7 @@ function getTraceabilityDetails(database: DatabaseSync, options: { lotNo?: strin
     params.push(options.workOrderNo);
   }
   const where = filters.length ? `WHERE ${filters.join(" AND ")}` : "";
-  const rows = database
+  const rows = await database
     .prepare(
       `
       SELECT tr.lot_no, w.work_order_no, p.name AS product_name, o.op_no, o.name AS operation_name,
@@ -516,10 +516,10 @@ function getTraceabilityDetails(database: DatabaseSync, options: { lotNo?: strin
   return { reportType: "traceability_details", lotNo: options.lotNo, workOrderNo: options.workOrderNo, rows };
 }
 
-function getScheduleSummary(database: DatabaseSync, options: { timeRange: string; groupBy: string }) {
+async function getScheduleSummary(database: Database, options: { timeRange: string; groupBy: string }) {
   const where = timeWhere(options.timeRange, "s.planned_start_at");
   const groupExpr = options.groupBy === "status" ? "s.status" : "s.equipment_label";
-  const rows = database
+  const rows = await database
     .prepare(
       `
       SELECT ${groupExpr} AS label,
@@ -540,12 +540,12 @@ function getScheduleSummary(database: DatabaseSync, options: { timeRange: string
   return { reportType: "schedule_summary", timeRange: options.timeRange, groupBy: options.groupBy, rows };
 }
 
-function getExecutionEvents(database: DatabaseSync, options: { timeRange: string; status?: string; limit: number }) {
+async function getExecutionEvents(database: Database, options: { timeRange: string; status?: string; limit: number }) {
   const where = timeWhere(options.timeRange, "ev.occurred_at");
   const params = [...where.params];
   const statusSql = options.status && options.status !== "all" ? `${where.sql ? " AND" : "WHERE"} ev.status = ?` : "";
   if (options.status && options.status !== "all") params.push(options.status);
-  const rows = database
+  const rows = await database
     .prepare(
       `
       SELECT ev.event_no, w.work_order_no, o.name AS operation_name, ev.event_type, ev.severity, ev.status,
@@ -563,7 +563,7 @@ function getExecutionEvents(database: DatabaseSync, options: { timeRange: string
   return { reportType: "execution_events", timeRange: options.timeRange, status: options.status ?? "all", rows };
 }
 
-function formatTaskProgress(data: ReturnType<typeof getTaskProgress>, localMode: boolean) {
+function formatTaskProgress(data: Awaited<ReturnType<typeof getTaskProgress>>, localMode: boolean) {
   const rows = data.rows as Array<{ task_no: string; product_name: string; status: string; planned_qty: number; completed_qty: number; progress_percent: number | null; yield_rate: number | null }>;
   return [
     `# 生产任务进度简报\n\n`,
@@ -577,7 +577,7 @@ function formatTaskProgress(data: ReturnType<typeof getTaskProgress>, localMode:
   ].filter(Boolean);
 }
 
-function formatProductionSummary(data: ReturnType<typeof getProductionReportSummary>, localMode: boolean) {
+function formatProductionSummary(data: Awaited<ReturnType<typeof getProductionReportSummary>>, localMode: boolean) {
   const rows = data.rows as Array<{ label: string; reported_qty: number; good_qty: number; bad_qty: number; yield_rate: number | null; last_report_at: string }>;
   return [
     `# 生产报工统计\n\n`,
@@ -590,7 +590,7 @@ function formatProductionSummary(data: ReturnType<typeof getProductionReportSumm
   ].filter(Boolean);
 }
 
-function formatQualitySummary(data: ReturnType<typeof getQualitySummary>, localMode: boolean) {
+function formatQualitySummary(data: Awaited<ReturnType<typeof getQualitySummary>>, localMode: boolean) {
   const rows = data.rows as Array<{ label: string; inspection_count: number; sample_qty: number; fail_qty: number; defect_qty: number; sample_pass_rate: number | null; last_inspected_at: string }>;
   return [
     `# 质量检验与缺陷统计\n\n`,
@@ -603,7 +603,7 @@ function formatQualitySummary(data: ReturnType<typeof getQualitySummary>, localM
   ].filter(Boolean);
 }
 
-function formatScheduleSummary(data: ReturnType<typeof getScheduleSummary>, localMode: boolean) {
+function formatScheduleSummary(data: Awaited<ReturnType<typeof getScheduleSummary>>, localMode: boolean) {
   const rows = data.rows as Array<{ label: string; schedule_count: number; running_count: number; risk_count: number; avg_progress: number | null; first_start_at: string; last_end_at: string }>;
   return [
     `# 排产看板统计\n\n`,
@@ -616,7 +616,7 @@ function formatScheduleSummary(data: ReturnType<typeof getScheduleSummary>, loca
   ].filter(Boolean);
 }
 
-function formatTraceability(data: ReturnType<typeof getTraceabilityDetails>, localMode: boolean) {
+function formatTraceability(data: Awaited<ReturnType<typeof getTraceabilityDetails>>, localMode: boolean) {
   const rows = data.rows as Array<{ lot_no: string; work_order_no: string; product_name: string; op_no: string; operation_name: string; equipment_label: string; operator_name: string | null; good_qty: number; bad_qty: number; quality_result: string }>;
   return [
     `# 批次追溯查询\n\n`,
@@ -629,7 +629,7 @@ function formatTraceability(data: ReturnType<typeof getTraceabilityDetails>, loc
   ].filter(Boolean);
 }
 
-function formatExecutionEvents(data: ReturnType<typeof getExecutionEvents>, localMode: boolean) {
+function formatExecutionEvents(data: Awaited<ReturnType<typeof getExecutionEvents>>, localMode: boolean) {
   const rows = data.rows as Array<{ event_no: string; work_order_no: string; operation_name: string; event_type: string; severity: string; status: string; message: string; occurred_at: string }>;
   return [
     `# 现场异常事件\n\n`,

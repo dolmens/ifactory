@@ -1,4 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
+import type { Database } from "./database";
+import { getSimulationIntervalMs, isSimulationEnabled } from "./simulation-config";
 import type {
   MesDefectSummary,
   MesExecutionEvent,
@@ -161,8 +162,8 @@ const operatorNames = ["周工", "陈明", "刘雨", "王磊", "赵悦", "李航
 const inspectorNames = ["顾检", "沈检", "罗检", "许检"];
 const defectTypes = ["尺寸超差", "表面划伤", "毛刺残留", "孔位偏移", "螺纹不良", "热处理硬度不足", "清洗残留"];
 
-export function initializeMesSchema(database: DatabaseSync) {
-  database.exec(`
+export async function initializeMesSchema(database: Database) {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS mes_products (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       part_no TEXT NOT NULL UNIQUE,
@@ -392,26 +393,26 @@ export function initializeMesSchema(database: DatabaseSync) {
   `);
 }
 
-export function seedMesIfNeeded(database: DatabaseSync) {
-  const count = database.prepare("SELECT COUNT(*) AS count FROM mes_products").get() as { count: number };
+export async function seedMesIfNeeded(database: Database) {
+  const count = (await database.prepare("SELECT COUNT(*) AS count FROM mes_products").get()) as { count: number };
   if (count.count > 0) {
     return;
   }
 
   const now = new Date();
   const nowIso = now.toISOString();
-  insertOperators(database, nowIso);
+  await insertOperators(database, nowIso);
 
   const productIds = new Map<number, { productId: number; routeId: number; seed: ProductSeed }>();
   for (const [index, seed] of products.entries()) {
-    const productId = insertProduct(database, seed, nowIso);
-    const routeId = insertRoute(database, productId, seed, nowIso);
-    insertOperations(database, routeId, seed);
+    const productId = await insertProduct(database, seed, nowIso);
+    const routeId = await insertRoute(database, productId, seed, nowIso);
+    await insertOperations(database, routeId, seed);
     productIds.set(index, { productId, routeId, seed });
   }
 
   for (let taskIndex = 0; taskIndex < 26; taskIndex++) {
-    const seedPack = productIds.get(taskIndex % products.length);
+    const seedPack = await productIds.get(taskIndex % products.length);
     if (!seedPack) continue;
 
     const taskStart = addHours(now, -20 * 24 + taskIndex * 18);
@@ -420,7 +421,7 @@ export function seedMesIfNeeded(database: DatabaseSync) {
     const taskStatus = plannedTaskStatus(taskIndex, taskStart, now);
     const taskNo = `PT-${formatCompactDate(taskStart)}-${String(taskIndex + 1).padStart(3, "0")}`;
     const taskEnd = addHours(taskStart, 42 + (taskIndex % 5) * 8);
-    const taskId = insertTask(database, {
+    const taskId = await insertTask(database, {
       taskNo,
       productId: seedPack.productId,
       plannedQty,
@@ -437,7 +438,7 @@ export function seedMesIfNeeded(database: DatabaseSync) {
       const lotNo = `LOT-${formatCompactDate(taskStart)}-${String(taskIndex * 4 + orderOffset + 1).padStart(4, "0")}`;
       const orderStart = addHours(taskStart, orderOffset * 8);
       const orderQty = Math.floor(plannedQty / orderCount) + (orderOffset === 0 ? plannedQty % orderCount : 0);
-      createWorkOrderWithExecutions(database, {
+      await createWorkOrderWithExecutions(database, {
         orderNo,
         lotNo,
         taskId,
@@ -453,23 +454,23 @@ export function seedMesIfNeeded(database: DatabaseSync) {
     }
   }
 
-  recalcAllWorkOrders(database, nowIso);
-  recalcAllTasks(database);
-  database
+  await recalcAllWorkOrders(database, nowIso);
+  await recalcAllTasks(database);
+  await database
     .prepare("INSERT INTO mes_simulation_state(key, value_json, updated_at) VALUES ('last_mes_tick_at', ?, ?)")
     .run(JSON.stringify(Date.now()), nowIso);
-  database
+  await database
     .prepare("INSERT INTO mes_simulation_state(key, value_json, updated_at) VALUES ('production_speed_factor', '18', ?)")
     .run(nowIso);
 }
 
-export function getMesSnapshot(database: DatabaseSync): MesSnapshot {
-  ensureLiveMesData(database);
-  runMesSimulation(database);
+export async function getMesSnapshot(database: Database): Promise<MesSnapshot> {
+  await ensureLiveMesData(database);
+  await runMesSimulation(database);
   const timestamp = new Date().toISOString();
 
-  const productsData = database.prepare("SELECT * FROM mes_products ORDER BY part_no").all() as MesProduct[];
-  const tasks = database
+  const productsData = (await database.prepare("SELECT * FROM mes_products ORDER BY part_no").all()) as MesProduct[];
+  const tasks = (await database
     .prepare(
       `
       SELECT t.*, p.name AS product_name, p.part_no
@@ -490,10 +491,10 @@ export function getMesSnapshot(database: DatabaseSync): MesSnapshot {
       LIMIT 40
     `
     )
-    .all() as MesTask[];
+    .all()) as MesTask[];
 
-  const workOrders = database.prepare(workOrderQuery("LIMIT 60")).all() as MesWorkOrder[];
-  const operations = database
+  const workOrders = (await database.prepare(workOrderQuery("LIMIT 60")).all()) as MesWorkOrder[];
+  const operations = (await database
     .prepare(
       `
       SELECT e.*, w.work_order_no, p.name AS product_name, o.op_no, o.name AS operation_name, u.name AS operator_name
@@ -514,9 +515,9 @@ export function getMesSnapshot(database: DatabaseSync): MesSnapshot {
       LIMIT 80
     `
     )
-    .all() as MesOperationExecution[];
+    .all()) as MesOperationExecution[];
 
-  const schedule = database
+  const schedule = (await database
     .prepare(
       `
       SELECT s.*, w.work_order_no, p.name AS product_name, o.op_no, o.name AS operation_name
@@ -529,9 +530,9 @@ export function getMesSnapshot(database: DatabaseSync): MesSnapshot {
       LIMIT 120
     `
     )
-    .all() as MesScheduleTask[];
+    .all()) as MesScheduleTask[];
 
-  const reports = database
+  const reports = (await database
     .prepare(
       `
       SELECT r.*, w.work_order_no, o.name AS operation_name, u.name AS operator_name
@@ -543,9 +544,9 @@ export function getMesSnapshot(database: DatabaseSync): MesSnapshot {
       LIMIT 80
     `
     )
-    .all() as MesProductionReport[];
+    .all()) as MesProductionReport[];
 
-  const inspections = database
+  const inspections = (await database
     .prepare(
       `
       SELECT q.*, w.work_order_no, p.name AS product_name, o.name AS operation_name, u.name AS inspector_name
@@ -558,9 +559,9 @@ export function getMesSnapshot(database: DatabaseSync): MesSnapshot {
       LIMIT 80
     `
     )
-    .all() as MesQualityInspection[];
+    .all()) as MesQualityInspection[];
 
-  const defects = database
+  const defects = (await database
     .prepare(
       `
       SELECT defect_type, SUM(defect_qty) AS defect_qty
@@ -570,9 +571,9 @@ export function getMesSnapshot(database: DatabaseSync): MesSnapshot {
       LIMIT 8
     `
     )
-    .all() as MesDefectSummary[];
+    .all()) as MesDefectSummary[];
 
-  const trace = database
+  const trace = (await database
     .prepare(
       `
       SELECT tr.*, w.work_order_no, p.name AS product_name, o.op_no, o.name AS operation_name, u.name AS operator_name
@@ -585,9 +586,9 @@ export function getMesSnapshot(database: DatabaseSync): MesSnapshot {
       LIMIT 100
     `
     )
-    .all() as MesTraceRecord[];
+    .all()) as MesTraceRecord[];
 
-  const events = database
+  const events = (await database
     .prepare(
       `
       SELECT ev.*, w.work_order_no, o.name AS operation_name
@@ -600,9 +601,9 @@ export function getMesSnapshot(database: DatabaseSync): MesSnapshot {
       LIMIT 80
     `
     )
-    .all() as MesExecutionEvent[];
+    .all()) as MesExecutionEvent[];
 
-  const today = database
+  const today = (await database
     .prepare(
       `
       SELECT
@@ -613,19 +614,19 @@ export function getMesSnapshot(database: DatabaseSync): MesSnapshot {
       WHERE reported_at > datetime('now', 'start of day')
     `
     )
-    .get() as { completed: number; good: number; bad: number };
+    .get()) as { completed: number; good: number; bad: number };
 
   const overview = {
-    activeTasks: scalar(database, "SELECT COUNT(*) FROM mes_production_tasks WHERE status IN ('scheduled', 'running', 'paused', 'delayed', 'abnormal')"),
-    runningOrders: scalar(database, "SELECT COUNT(*) FROM mes_work_orders WHERE status = 'running'"),
-    runningOperations: scalar(database, "SELECT COUNT(*) FROM mes_operation_executions WHERE status = 'running'"),
+    activeTasks: await scalar(database, "SELECT COUNT(*) FROM mes_production_tasks WHERE status IN ('scheduled', 'running', 'paused', 'delayed', 'abnormal')"),
+    runningOrders: await scalar(database, "SELECT COUNT(*) FROM mes_work_orders WHERE status = 'running'"),
+    runningOperations: await scalar(database, "SELECT COUNT(*) FROM mes_operation_executions WHERE status = 'running'"),
     todayCompletedQty: today.completed,
     todayGoodQty: today.good,
     todayBadQty: today.bad,
     todayYield: today.completed ? round((today.good / today.completed) * 100, 1) : 100,
-    delayedOrders: scalar(database, "SELECT COUNT(*) FROM mes_work_orders WHERE status = 'delayed'"),
-    openEvents: scalar(database, "SELECT COUNT(*) FROM mes_execution_events WHERE status = 'open'"),
-    qualityAlerts: scalar(database, "SELECT COUNT(*) FROM mes_quality_inspections WHERE result != 'pass' AND inspected_at > datetime('now', '-7 days')"),
+    delayedOrders: await scalar(database, "SELECT COUNT(*) FROM mes_work_orders WHERE status = 'delayed'"),
+    openEvents: await scalar(database, "SELECT COUNT(*) FROM mes_execution_events WHERE status = 'open'"),
+    qualityAlerts: await scalar(database, "SELECT COUNT(*) FROM mes_quality_inspections WHERE result != 'pass' AND inspected_at > datetime('now', '-7 days')"),
     scheduleLoad: round(average(schedule.filter((item) => item.status !== "completed").map((item) => item.progress_percent)), 1)
   };
 
@@ -643,36 +644,39 @@ export function getMesSnapshot(database: DatabaseSync): MesSnapshot {
     trace,
     events,
     charts: {
-      dailyOutput: dailyOutput(database),
-      processWip: processWip(database),
-      qualityTrend: qualityTrend(database)
+      dailyOutput: await dailyOutput(database),
+      processWip: await processWip(database),
+      qualityTrend: await qualityTrend(database)
     }
   };
 }
 
-function runMesSimulation(database: DatabaseSync) {
+async function runMesSimulation(database: Database) {
+  if (!isSimulationEnabled("MES")) return;
+
   const nowMs = Date.now();
-  const state = database.prepare("SELECT value_json FROM mes_simulation_state WHERE key = 'last_mes_tick_at'").get() as
+  const state = (await database.prepare("SELECT value_json FROM mes_simulation_state WHERE key = 'last_mes_tick_at'").get()) as
     | { value_json: string }
     | undefined;
   const lastTick = state ? Number(JSON.parse(state.value_json)) : nowMs;
   const elapsedRealSeconds = Math.max(1, Math.min(60, Math.floor((nowMs - lastTick) / 1000)));
-  const factorRow = database.prepare("SELECT value_json FROM mes_simulation_state WHERE key = 'production_speed_factor'").get() as
+  const factorRow = (await database.prepare("SELECT value_json FROM mes_simulation_state WHERE key = 'production_speed_factor'").get()) as
     | { value_json: string }
     | undefined;
   const speedFactor = factorRow ? Number(JSON.parse(factorRow.value_json)) : 18;
   const now = new Date().toISOString();
 
-  if (nowMs - lastTick >= 2_000) {
-    protectFutureSchedule(database, now);
-    advanceRunningOperations(database, elapsedRealSeconds * speedFactor, now);
-    releasePausedOperations(database, now);
-    startWaitingOperations(database, now);
-    markDelayed(database, now);
-    recalcAllWorkOrders(database, now);
-    recalcAllTasks(database);
-    cleanupMes(database);
-    database
+  const minIntervalMs = getSimulationIntervalMs("MES");
+  if (nowMs - lastTick >= minIntervalMs) {
+    await protectFutureSchedule(database, now);
+    await advanceRunningOperations(database, elapsedRealSeconds * speedFactor, now);
+    await releasePausedOperations(database, now);
+    await startWaitingOperations(database, now);
+    await markDelayed(database, now);
+    await recalcAllWorkOrders(database, now);
+    await recalcAllTasks(database);
+    await cleanupMes(database);
+    await database
       .prepare(
         "INSERT INTO mes_simulation_state(key, value_json, updated_at) VALUES ('last_mes_tick_at', ?, ?) ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at"
       )
@@ -680,15 +684,17 @@ function runMesSimulation(database: DatabaseSync) {
   }
 }
 
-function ensureLiveMesData(database: DatabaseSync) {
-  const activeOrders = scalar(database, "SELECT COUNT(*) FROM mes_work_orders WHERE status IN ('waiting', 'running', 'paused', 'delayed', 'abnormal')");
+async function ensureLiveMesData(database: Database) {
+  if (!isSimulationEnabled("MES")) return;
+
+  const activeOrders = await scalar(database, "SELECT COUNT(*) FROM mes_work_orders WHERE status IN ('waiting', 'running', 'paused', 'delayed', 'abnormal')");
   if (activeOrders > 0) {
     return;
   }
 
   const now = new Date();
   const nowIso = now.toISOString();
-  const productRows = database
+  const productRows = (await database
     .prepare(
       `
       SELECT p.id AS product_id, p.part_no, r.id AS route_id
@@ -697,7 +703,7 @@ function ensureLiveMesData(database: DatabaseSync) {
       ORDER BY p.id
     `
     )
-    .all() as Array<{ product_id: number; part_no: string; route_id: number }>;
+    .all()) as Array<{ product_id: number; part_no: string; route_id: number }>;
 
   for (let index = 0; index < 8; index++) {
     const seed = products[index % products.length];
@@ -707,10 +713,10 @@ function ensureLiveMesData(database: DatabaseSync) {
     const plannedStart = addHours(now, -6 + index * 3);
     const plannedQty = 180 + (index % 4) * 45;
     const taskNo = `PT-LIVE-${formatCompactDate(now)}-${String(index + 1).padStart(3, "0")}`;
-    const exists = database.prepare("SELECT id FROM mes_production_tasks WHERE task_no = ?").get(taskNo) as { id: number } | undefined;
+    const exists = (await database.prepare("SELECT id FROM mes_production_tasks WHERE task_no = ?").get(taskNo)) as { id: number } | undefined;
     if (exists) continue;
 
-    const taskId = insertTask(database, {
+    const taskId = await insertTask(database, {
       taskNo,
       productId: row.product_id,
       plannedQty,
@@ -723,7 +729,7 @@ function ensureLiveMesData(database: DatabaseSync) {
 
     const orderCount = index % 2 === 0 ? 2 : 1;
     for (let orderOffset = 0; orderOffset < orderCount; orderOffset++) {
-      createWorkOrderWithExecutions(database, {
+      await createWorkOrderWithExecutions(database, {
         orderNo: `WO-LIVE-${formatCompactDate(now)}-${String(index + 1).padStart(3, "0")}-${orderOffset + 1}`,
         lotNo: `LOT-LIVE-${formatCompactDate(now)}-${String(index * 3 + orderOffset + 1).padStart(4, "0")}`,
         taskId,
@@ -739,12 +745,12 @@ function ensureLiveMesData(database: DatabaseSync) {
     }
   }
 
-  recalcAllWorkOrders(database, nowIso);
-  recalcAllTasks(database);
+  await recalcAllWorkOrders(database, nowIso);
+  await recalcAllTasks(database);
 }
 
-function advanceRunningOperations(database: DatabaseSync, elapsedSimSeconds: number, now: string) {
-  const rows = database
+async function advanceRunningOperations(database: Database, elapsedSimSeconds: number, now: string) {
+  const rows = (await database
     .prepare(
       `
       SELECT e.*, o.inspection_required, o.first_piece_required, o.name AS operation_name, w.work_order_no, w.lot_no
@@ -755,15 +761,15 @@ function advanceRunningOperations(database: DatabaseSync, elapsedSimSeconds: num
       ORDER BY e.started_at
     `
     )
-    .all() as ExecutionRow[];
+    .all()) as ExecutionRow[];
 
   for (const row of rows) {
     if (Math.random() < 0.006) {
-      pauseExecution(database, row, "过程节拍波动，现场确认中", "process_pause", "warning", now);
+      await pauseExecution(database, row, "过程节拍波动，现场确认中", "process_pause", "warning", now);
       continue;
     }
     if (Math.random() < 0.003) {
-      pauseExecution(database, row, "检验结果待复核，工序冻结", "quality_hold", "critical", now);
+      await pauseExecution(database, row, "检验结果待复核，工序冻结", "quality_hold", "critical", now);
       continue;
     }
 
@@ -778,7 +784,7 @@ function advanceRunningOperations(database: DatabaseSync, elapsedSimSeconds: num
     const completed = nextCompleted >= row.planned_qty;
     const progress = round((nextCompleted / row.planned_qty) * 100, 1);
 
-    database
+    await database
       .prepare(
         `
         UPDATE mes_operation_executions
@@ -789,7 +795,7 @@ function advanceRunningOperations(database: DatabaseSync, elapsedSimSeconds: num
       )
       .run(nextCompleted, newGood, newBad, progress, completed ? "completed" : "running", completed ? now : null, now, row.id);
 
-    database.prepare("UPDATE mes_schedule_tasks SET progress_percent = ?, status = ?, actual_end_at = ? WHERE work_order_id = ? AND operation_id = ?").run(
+    await database.prepare("UPDATE mes_schedule_tasks SET progress_percent = ?, status = ?, actual_end_at = ? WHERE work_order_id = ? AND operation_id = ?").run(
       progress,
       completed ? "completed" : "running",
       completed ? now : null,
@@ -797,22 +803,22 @@ function advanceRunningOperations(database: DatabaseSync, elapsedSimSeconds: num
       row.operation_id
     );
 
-    maybeCreateReport(database, row, produced, newGood, newBad, completed, now);
+    await maybeCreateReport(database, row, produced, newGood, newBad, completed, now);
 
     if (completed) {
-      finalizeTrace(database, row, nextCompleted, row.good_qty + newGood, row.bad_qty + newBad, now);
+      await finalizeTrace(database, row, nextCompleted, row.good_qty + newGood, row.bad_qty + newBad, now);
       if (row.inspection_required) {
-        createInspection(database, row, row.good_qty + newGood, row.bad_qty + newBad, row.first_piece_required ? "first_piece" : "patrol", now);
+        await createInspection(database, row, row.good_qty + newGood, row.bad_qty + newBad, row.first_piece_required ? "first_piece" : "patrol", now);
       }
-      startNextOperation(database, row, now);
+      await startNextOperation(database, row, now);
     } else {
-      ensureTrace(database, row, now);
+      await ensureTrace(database, row, now);
     }
   }
 }
 
-function protectFutureSchedule(database: DatabaseSync, now: string) {
-  database
+async function protectFutureSchedule(database: Database, now: string) {
+  await database
     .prepare(
       `
       UPDATE mes_operation_executions
@@ -823,7 +829,7 @@ function protectFutureSchedule(database: DatabaseSync, now: string) {
     `
     )
     .run(now, now);
-  database
+  await database
     .prepare(
       `
       UPDATE mes_schedule_tasks
@@ -834,7 +840,7 @@ function protectFutureSchedule(database: DatabaseSync, now: string) {
     `
     )
     .run(now);
-  database
+  await database
     .prepare(
       `
       UPDATE mes_work_orders
@@ -851,8 +857,8 @@ function protectFutureSchedule(database: DatabaseSync, now: string) {
     .run(now);
 }
 
-function releasePausedOperations(database: DatabaseSync, now: string) {
-  const rows = database
+async function releasePausedOperations(database: Database, now: string) {
+  const rows = (await database
     .prepare(
       `
       SELECT e.*, o.inspection_required, o.first_piece_required, o.name AS operation_name, w.work_order_no, w.lot_no
@@ -864,23 +870,23 @@ function releasePausedOperations(database: DatabaseSync, now: string) {
       LIMIT 12
     `
     )
-    .all() as ExecutionRow[];
+    .all()) as ExecutionRow[];
 
   for (const row of rows) {
     if (Math.random() < 0.32) {
-      database
+      await database
         .prepare("UPDATE mes_operation_executions SET status = 'running', abnormal_flag = 0, pause_reason = NULL, updated_at = ? WHERE id = ?")
         .run(now, row.id);
-      database.prepare("UPDATE mes_schedule_tasks SET status = 'running' WHERE work_order_id = ? AND operation_id = ?").run(row.work_order_id, row.operation_id);
-      database
+      await database.prepare("UPDATE mes_schedule_tasks SET status = 'running' WHERE work_order_id = ? AND operation_id = ?").run(row.work_order_id, row.operation_id);
+      await database
         .prepare("UPDATE mes_execution_events SET status = 'closed', resolved_at = ? WHERE work_order_id = ? AND operation_id = ? AND status = 'open'")
         .run(now, row.work_order_id, row.operation_id);
     }
   }
 }
 
-function startWaitingOperations(database: DatabaseSync, now: string) {
-  const waitingOrders = database
+async function startWaitingOperations(database: Database, now: string) {
+  const waitingOrders = (await database
     .prepare(
       `
       SELECT w.id, w.actual_start_at
@@ -890,20 +896,20 @@ function startWaitingOperations(database: DatabaseSync, now: string) {
       LIMIT 8
     `
     )
-    .all(now) as Array<{ id: number; actual_start_at: string | null }>;
+    .all(now)) as Array<{ id: number; actual_start_at: string | null }>;
 
   for (const order of waitingOrders) {
-    const first = database
+    const first = (await database
       .prepare("SELECT * FROM mes_operation_executions WHERE work_order_id = ? ORDER BY sequence_no LIMIT 1")
-      .get(order.id) as ExecutionRow | undefined;
+      .get(order.id)) as ExecutionRow | undefined;
     if (first && first.status === "waiting" && Math.random() < 0.55) {
-      database
+      await database
         .prepare("UPDATE mes_operation_executions SET status = 'running', started_at = COALESCE(started_at, ?), updated_at = ? WHERE id = ?")
         .run(now, now, first.id);
-      database
+      await database
         .prepare("UPDATE mes_schedule_tasks SET status = 'running', actual_start_at = COALESCE(actual_start_at, ?) WHERE work_order_id = ? AND operation_id = ?")
         .run(now, first.work_order_id, first.operation_id);
-      database.prepare("UPDATE mes_work_orders SET status = 'running', actual_start_at = COALESCE(actual_start_at, ?), current_operation_id = ? WHERE id = ?").run(
+      await database.prepare("UPDATE mes_work_orders SET status = 'running', actual_start_at = COALESCE(actual_start_at, ?), current_operation_id = ? WHERE id = ?").run(
         now,
         first.operation_id,
         order.id
@@ -912,29 +918,29 @@ function startWaitingOperations(database: DatabaseSync, now: string) {
   }
 }
 
-function startNextOperation(database: DatabaseSync, row: ExecutionRow, now: string) {
-  const next = database
+async function startNextOperation(database: Database, row: ExecutionRow, now: string) {
+  const next = (await database
     .prepare("SELECT * FROM mes_operation_executions WHERE work_order_id = ? AND sequence_no > ? ORDER BY sequence_no LIMIT 1")
-    .get(row.work_order_id, row.sequence_no) as ExecutionRow | undefined;
+    .get(row.work_order_id, row.sequence_no)) as ExecutionRow | undefined;
 
   if (!next) {
-    database
+    await database
       .prepare("UPDATE mes_work_orders SET status = 'completed', progress_percent = 100, actual_end_at = ?, current_operation_id = NULL WHERE id = ?")
       .run(now, row.work_order_id);
     return;
   }
 
-  database
+  await database
     .prepare("UPDATE mes_operation_executions SET status = 'running', started_at = COALESCE(started_at, ?), input_qty = ?, updated_at = ? WHERE id = ?")
     .run(now, Math.max(1, row.good_qty), now, next.id);
-  database
+  await database
     .prepare("UPDATE mes_schedule_tasks SET status = 'running', actual_start_at = COALESCE(actual_start_at, ?) WHERE work_order_id = ? AND operation_id = ?")
     .run(now, next.work_order_id, next.operation_id);
-  database.prepare("UPDATE mes_work_orders SET current_operation_id = ?, status = 'running' WHERE id = ?").run(next.operation_id, row.work_order_id);
+  await database.prepare("UPDATE mes_work_orders SET current_operation_id = ?, status = 'running' WHERE id = ?").run(next.operation_id, row.work_order_id);
 }
 
-function markDelayed(database: DatabaseSync, now: string) {
-  const rows = database
+async function markDelayed(database: Database, now: string) {
+  const rows = (await database
     .prepare(
       `
       SELECT id, work_order_no, current_operation_id
@@ -943,23 +949,23 @@ function markDelayed(database: DatabaseSync, now: string) {
       LIMIT 20
     `
     )
-    .all(now) as Array<{ id: number; work_order_no: string; current_operation_id: number | null }>;
+    .all(now)) as Array<{ id: number; work_order_no: string; current_operation_id: number | null }>;
   for (const row of rows) {
-    database.prepare("UPDATE mes_work_orders SET status = 'delayed' WHERE id = ?").run(row.id);
-    database.prepare("UPDATE mes_schedule_tasks SET status = 'delayed' WHERE work_order_id = ? AND status != 'completed'").run(row.id);
+    await database.prepare("UPDATE mes_work_orders SET status = 'delayed' WHERE id = ?").run(row.id);
+    await database.prepare("UPDATE mes_schedule_tasks SET status = 'delayed' WHERE work_order_id = ? AND status != 'completed'").run(row.id);
     const operationId =
       row.current_operation_id ??
-      ((database.prepare("SELECT operation_id FROM mes_operation_executions WHERE work_order_id = ? ORDER BY sequence_no LIMIT 1").get(row.id) as
+      (((await database.prepare("SELECT operation_id FROM mes_operation_executions WHERE work_order_id = ? ORDER BY sequence_no LIMIT 1").get(row.id)) as
         | { operation_id: number }
         | undefined)?.operation_id ?? 0);
     if (operationId) {
-      createEvent(database, row.id, operationId, "schedule_delay", "warning", `工单 ${row.work_order_no} 超出计划结束时间`, now, false);
+      await createEvent(database, row.id, operationId, "schedule_delay", "warning", `工单 ${row.work_order_no} 超出计划结束时间`, now, false);
     }
   }
 }
 
-function createWorkOrderWithExecutions(
-  database: DatabaseSync,
+async function createWorkOrderWithExecutions(
+  database: Database,
   input: {
     orderNo: string;
     lotNo: string;
@@ -978,7 +984,7 @@ function createWorkOrderWithExecutions(
   const plannedEnd = addHours(input.plannedStart, totalHours + input.seed.operations.length * 0.6);
   const isFuture = input.plannedStart.getTime() > input.now.getTime();
   const ageRatio = clamp((input.now.getTime() - input.plannedStart.getTime()) / Math.max(1, plannedEnd.getTime() - input.plannedStart.getTime()), 0, 1.4);
-  const orderId = insertWorkOrder(database, {
+  const orderId = await insertWorkOrder(database, {
     orderNo: input.orderNo,
     lotNo: input.lotNo,
     taskId: input.taskId,
@@ -989,9 +995,9 @@ function createWorkOrderWithExecutions(
     plannedEnd,
     status: isFuture ? "waiting" : ageRatio >= 1 ? "completed" : "running"
   });
-  const routeOps = database
+  const routeOps = (await database
     .prepare("SELECT * FROM mes_route_operations WHERE route_id = ? ORDER BY sequence_no")
-    .all(input.routeId) as Array<{
+    .all(input.routeId)) as Array<{
     id: number;
     op_no: string;
     sequence_no: number;
@@ -1028,7 +1034,7 @@ function createWorkOrderWithExecutions(
     const endedAt = status === "completed" ? opEnd.toISOString() : null;
     const abnormal = status === "paused" ? 1 : 0;
 
-    insertExecution(database, {
+    await insertExecution(database, {
       orderId,
       operationId: routeOp.id,
       sequenceNo: routeOp.sequence_no,
@@ -1050,7 +1056,7 @@ function createWorkOrderWithExecutions(
       nowIso: input.now.toISOString()
     });
 
-    insertSchedule(database, {
+    await insertSchedule(database, {
       orderId,
       operationId: routeOp.id,
       equipmentLabel: routeOp.equipment_label,
@@ -1064,8 +1070,8 @@ function createWorkOrderWithExecutions(
     });
 
     if (completedQty > 0) {
-      createSeedReport(database, orderId, routeOp.id, operatorId, completedQty, goodQty, badQty, endedAt ?? input.now.toISOString(), status === "completed");
-      createSeedTrace(database, {
+      await createSeedReport(database, orderId, routeOp.id, operatorId, completedQty, goodQty, badQty, endedAt ?? input.now.toISOString(), status === "completed");
+      await createSeedTrace(database, {
         lotNo: input.lotNo,
         orderId,
         operationId: routeOp.id,
@@ -1081,7 +1087,7 @@ function createWorkOrderWithExecutions(
         result: badQty > Math.max(1, completedQty * 0.04) ? "fail" : endedAt ? "pass" : "pending"
       });
       if (routeOp.inspection_required && (status === "completed" || routeOp.first_piece_required)) {
-        const inspectionId = createSeedInspection(database, {
+        const inspectionId = await createSeedInspection(database, {
           orderId,
           operationId: routeOp.id,
           inspectorId: pickInspectorId(routeOp.sequence_no + input.taskIndex),
@@ -1091,30 +1097,30 @@ function createWorkOrderWithExecutions(
           inspectedAt: endedAt ?? addMinutes(new Date(startedAt ?? input.now), 30).toISOString()
         });
         if (inspectionId && badQty > 0) {
-          createDefects(database, inspectionId, badQty, routeOp.name);
+          await createDefects(database, inspectionId, badQty, routeOp.name);
         }
       }
     }
 
     if (status === "paused") {
-      createEvent(database, orderId, routeOp.id, "process_pause", "warning", `${input.orderNo} ${routeOp.name} 节拍异常，等待现场确认`, input.now.toISOString(), false);
+      await createEvent(database, orderId, routeOp.id, "process_pause", "warning", `${input.orderNo} ${routeOp.name} 节拍异常，等待现场确认`, input.now.toISOString(), false);
     } else if (badQty > Math.max(2, completedQty * 0.05)) {
-      createEvent(database, orderId, routeOp.id, "quality_hold", "critical", `${input.orderNo} ${routeOp.name} 不良比例偏高，质量冻结`, input.now.toISOString(), status === "completed");
+      await createEvent(database, orderId, routeOp.id, "quality_hold", "critical", `${input.orderNo} ${routeOp.name} 不良比例偏高，质量冻结`, input.now.toISOString(), status === "completed");
     }
 
     cursor = addMinutes(opEnd, 30 + (routeOp.sequence_no % 3) * 12);
   }
 }
 
-function recalcAllWorkOrders(database: DatabaseSync, now: string) {
-  const orders = database.prepare("SELECT id FROM mes_work_orders").all() as Array<{ id: number }>;
+async function recalcAllWorkOrders(database: Database, now: string) {
+  const orders = (await database.prepare("SELECT id FROM mes_work_orders").all()) as Array<{ id: number }>;
   for (const order of orders) {
-    recalcWorkOrder(database, order.id, now);
+    await recalcWorkOrder(database, order.id, now);
   }
 }
 
-function recalcWorkOrder(database: DatabaseSync, workOrderId: number, now: string) {
-  const summary = database
+async function recalcWorkOrder(database: Database, workOrderId: number, now: string) {
+  const summary = (await database
     .prepare(
       `
       SELECT
@@ -1129,7 +1135,7 @@ function recalcWorkOrder(database: DatabaseSync, workOrderId: number, now: strin
       WHERE work_order_id = ?
     `
     )
-    .get(workOrderId) as {
+    .get(workOrderId)) as {
     total_ops: number;
     completed_ops: number;
     active_ops: number;
@@ -1138,10 +1144,10 @@ function recalcWorkOrder(database: DatabaseSync, workOrderId: number, now: strin
     bad_sum: number;
     planned_sum: number;
   };
-  const current = database
+  const current = (await database
     .prepare("SELECT operation_id, status FROM mes_operation_executions WHERE work_order_id = ? AND status IN ('running', 'paused', 'abnormal', 'waiting') ORDER BY sequence_no LIMIT 1")
-    .get(workOrderId) as { operation_id: number; status: string } | undefined;
-  const order = database.prepare("SELECT planned_qty, planned_end_at, status FROM mes_work_orders WHERE id = ?").get(workOrderId) as
+    .get(workOrderId)) as { operation_id: number; status: string } | undefined;
+  const order = (await database.prepare("SELECT planned_qty, planned_end_at, status FROM mes_work_orders WHERE id = ?").get(workOrderId)) as
     | { planned_qty: number; planned_end_at: string; status: string }
     | undefined;
   if (!order) return;
@@ -1150,7 +1156,7 @@ function recalcWorkOrder(database: DatabaseSync, workOrderId: number, now: strin
   if (status === "waiting") status = new Date(order.planned_end_at).getTime() < Date.now() ? "delayed" : "waiting";
   if (summary.completed_ops === summary.total_ops) status = "completed";
   const progress = summary.planned_sum ? round((summary.completed_sum / summary.planned_sum) * 100, 1) : 0;
-  database
+  await database
     .prepare(
       `
       UPDATE mes_work_orders
@@ -1174,10 +1180,10 @@ function recalcWorkOrder(database: DatabaseSync, workOrderId: number, now: strin
     );
 }
 
-function recalcAllTasks(database: DatabaseSync) {
-  const tasks = database.prepare("SELECT id, planned_start_at, planned_end_at FROM mes_production_tasks").all() as Array<{ id: number; planned_start_at: string; planned_end_at: string }>;
+async function recalcAllTasks(database: Database) {
+  const tasks = (await database.prepare("SELECT id, planned_start_at, planned_end_at FROM mes_production_tasks").all()) as Array<{ id: number; planned_start_at: string; planned_end_at: string }>;
   for (const task of tasks) {
-    const summary = database
+    const summary = (await database
       .prepare(
         `
         SELECT
@@ -1193,7 +1199,7 @@ function recalcAllTasks(database: DatabaseSync) {
         WHERE task_id = ?
       `
       )
-      .get(task.id) as {
+      .get(task.id)) as {
       total_orders: number;
       completed_orders: number;
       abnormal_orders: number;
@@ -1208,7 +1214,7 @@ function recalcAllTasks(database: DatabaseSync) {
     else if (summary.abnormal_orders > 0) status = "abnormal";
     else if (summary.delayed_orders > 0 || new Date(task.planned_end_at).getTime() < Date.now()) status = "delayed";
     else if (summary.waiting_orders === summary.total_orders && new Date(task.planned_start_at).getTime() > Date.now()) status = "scheduled";
-    database
+    await database
       .prepare(
         `
         UPDATE mes_production_tasks
@@ -1222,21 +1228,21 @@ function recalcAllTasks(database: DatabaseSync) {
   }
 }
 
-function insertOperators(database: DatabaseSync, nowIso: string) {
+async function insertOperators(database: Database, nowIso: string) {
   const insert = database.prepare("INSERT INTO mes_operators(name, role, team, skill_tags, status) VALUES (?, ?, ?, ?, ?)");
   for (const [index, name] of operatorNames.entries()) {
-    insert.run(name, "operator", index % 2 === 0 ? "甲班" : "乙班", JSON.stringify(["机加工", index % 3 === 0 ? "调机" : "巡检配合"]), "active");
+    await insert.run(name, "operator", index % 2 === 0 ? "甲班" : "乙班", JSON.stringify(["机加工", index % 3 === 0 ? "调机" : "巡检配合"]), "active");
   }
   for (const [index, name] of inspectorNames.entries()) {
-    insert.run(name, "inspector", index % 2 === 0 ? "甲班" : "乙班", JSON.stringify(["质量检验", "量具"]), "active");
+    await insert.run(name, "inspector", index % 2 === 0 ? "甲班" : "乙班", JSON.stringify(["质量检验", "量具"]), "active");
   }
-  insert.run("林班长", "leader", "甲班", JSON.stringify(["现场协调", "异常处理"]), "active");
-  insert.run("马班长", "leader", "乙班", JSON.stringify(["现场协调", "异常处理"]), "active");
-  database.prepare("INSERT INTO mes_simulation_state(key, value_json, updated_at) VALUES ('mes_operator_seeded_at', ?, ?)").run(JSON.stringify(nowIso), nowIso);
+  await insert.run("林班长", "leader", "甲班", JSON.stringify(["现场协调", "异常处理"]), "active");
+  await insert.run("马班长", "leader", "乙班", JSON.stringify(["现场协调", "异常处理"]), "active");
+  await database.prepare("INSERT INTO mes_simulation_state(key, value_json, updated_at) VALUES ('mes_operator_seeded_at', ?, ?)").run(JSON.stringify(nowIso), nowIso);
 }
 
-function insertProduct(database: DatabaseSync, seed: ProductSeed, nowIso: string) {
-  const result = database
+async function insertProduct(database: Database, seed: ProductSeed, nowIso: string) {
+  const result = await database
     .prepare(
       "INSERT INTO mes_products(part_no, name, drawing_no, revision, material_grade, process_family, status, created_at) VALUES (?, ?, ?, ?, ?, ?, 'active', ?)"
     )
@@ -1244,14 +1250,14 @@ function insertProduct(database: DatabaseSync, seed: ProductSeed, nowIso: string
   return Number(result.lastInsertRowid);
 }
 
-function insertRoute(database: DatabaseSync, productId: number, seed: ProductSeed, nowIso: string) {
-  const result = database
+async function insertRoute(database: Database, productId: number, seed: ProductSeed, nowIso: string) {
+  const result = await database
     .prepare("INSERT INTO mes_process_routes(product_id, route_code, route_name, revision, status, created_at) VALUES (?, ?, ?, ?, 'active', ?)")
     .run(productId, `RT-${seed.partNo}`, `${seed.name} 标准工艺路线`, seed.revision, nowIso);
   return Number(result.lastInsertRowid);
 }
 
-function insertOperations(database: DatabaseSync, routeId: number, seed: ProductSeed) {
+async function insertOperations(database: Database, routeId: number, seed: ProductSeed) {
   const insert = database.prepare(
     `
     INSERT INTO mes_route_operations(
@@ -1261,12 +1267,12 @@ function insertOperations(database: DatabaseSync, routeId: number, seed: Product
   `
   );
   for (const [index, item] of seed.operations.entries()) {
-    insert.run(routeId, item.opNo, index + 1, item.name, item.workstation, item.equipmentLabel, item.equipmentType, item.cycle, item.setup, item.inspect ? 1 : 0, item.firstPiece ? 1 : 0, item.risk);
+    await insert.run(routeId, item.opNo, index + 1, item.name, item.workstation, item.equipmentLabel, item.equipmentType, item.cycle, item.setup, item.inspect ? 1 : 0, item.firstPiece ? 1 : 0, item.risk);
   }
 }
 
-function insertTask(
-  database: DatabaseSync,
+async function insertTask(
+  database: Database,
   input: {
     taskNo: string;
     productId: number;
@@ -1278,7 +1284,7 @@ function insertTask(
     nowIso: string;
   }
 ) {
-  const result = database
+  const result = await database
     .prepare(
       `
       INSERT INTO mes_production_tasks(
@@ -1291,8 +1297,8 @@ function insertTask(
   return Number(result.lastInsertRowid);
 }
 
-function insertWorkOrder(
-  database: DatabaseSync,
+async function insertWorkOrder(
+  database: Database,
   input: {
     orderNo: string;
     lotNo: string;
@@ -1305,7 +1311,7 @@ function insertWorkOrder(
     status: string;
   }
 ) {
-  const result = database
+  const result = await database
     .prepare(
       `
       INSERT INTO mes_work_orders(
@@ -1318,8 +1324,8 @@ function insertWorkOrder(
   return Number(result.lastInsertRowid);
 }
 
-function insertExecution(
-  database: DatabaseSync,
+async function insertExecution(
+  database: Database,
   input: {
     orderId: number;
     operationId: number;
@@ -1342,7 +1348,7 @@ function insertExecution(
     nowIso: string;
   }
 ) {
-  database
+  await database
     .prepare(
       `
       INSERT INTO mes_operation_executions(
@@ -1375,8 +1381,8 @@ function insertExecution(
     );
 }
 
-function insertSchedule(
-  database: DatabaseSync,
+async function insertSchedule(
+  database: Database,
   input: {
     orderId: number;
     operationId: number;
@@ -1390,7 +1396,7 @@ function insertSchedule(
     sortIndex: number;
   }
 ) {
-  database
+  await database
     .prepare(
       `
       INSERT INTO mes_schedule_tasks(
@@ -1402,28 +1408,28 @@ function insertSchedule(
     .run(input.orderId, input.operationId, input.equipmentLabel, input.plannedStart.toISOString(), input.plannedEnd.toISOString(), input.actualStart, input.actualEnd, input.status, input.progress, input.sortIndex);
 }
 
-function maybeCreateReport(database: DatabaseSync, row: ExecutionRow, produced: number, good: number, bad: number, completed: boolean, now: string) {
-  const last = database
+async function maybeCreateReport(database: Database, row: ExecutionRow, produced: number, good: number, bad: number, completed: boolean, now: string) {
+  const last = (await database
     .prepare("SELECT COALESCE(SUM(reported_qty), 0) AS qty FROM mes_production_reports WHERE work_order_id = ? AND operation_id = ?")
-    .get(row.work_order_id, row.operation_id) as { qty: number };
+    .get(row.work_order_id, row.operation_id)) as { qty: number };
   if (!completed && row.completed_qty + produced - last.qty < 35) {
     return;
   }
-  createSeedReport(database, row.work_order_id, row.operation_id, row.operator_id ?? pickOperatorId(row.sequence_no), produced, good, bad, now, completed);
+  await createSeedReport(database, row.work_order_id, row.operation_id, row.operator_id ?? pickOperatorId(row.sequence_no), produced, good, bad, now, completed);
 }
 
-function createSeedReport(database: DatabaseSync, workOrderId: number, operationId: number, operatorId: number | null, qty: number, good: number, bad: number, reportedAt: string, completed: boolean) {
+async function createSeedReport(database: Database, workOrderId: number, operationId: number, operatorId: number | null, qty: number, good: number, bad: number, reportedAt: string, completed: boolean) {
   if (qty <= 0) return;
   const reportNo = `RP-${formatCompactDate(new Date(reportedAt))}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-  database
+  await database
     .prepare(
       "INSERT OR IGNORE INTO mes_production_reports(report_no, work_order_id, operation_id, operator_id, reported_qty, good_qty, bad_qty, report_type, reported_at, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .run(reportNo, workOrderId, operationId, operatorId, qty, good, bad, "auto", reportedAt, completed ? "工序完工报工" : "阶段性报工");
 }
 
-function createSeedInspection(
-  database: DatabaseSync,
+async function createSeedInspection(
+  database: Database,
   input: {
     orderId: number;
     operationId: number;
@@ -1438,7 +1444,7 @@ function createSeedInspection(
   const failQty = Math.min(sampleQty, input.badQty > 0 ? Math.max(1, Math.round((input.badQty / Math.max(1, input.completedQty)) * sampleQty)) : 0);
   const result = failQty === 0 ? "pass" : failQty > 2 ? "fail" : "conditional_accept";
   const inspectionNo = `QI-${formatCompactDate(new Date(input.inspectedAt))}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-  const insert = database
+  const insert = await database
     .prepare(
       "INSERT OR IGNORE INTO mes_quality_inspections(inspection_no, work_order_id, operation_id, inspector_id, inspection_type, sample_qty, pass_qty, fail_qty, result, inspected_at, note) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
@@ -1446,8 +1452,8 @@ function createSeedInspection(
   return Number(insert.lastInsertRowid);
 }
 
-function createInspection(database: DatabaseSync, row: ExecutionRow, goodQty: number, badQty: number, type: string, now: string) {
-  const inspectionId = createSeedInspection(database, {
+async function createInspection(database: Database, row: ExecutionRow, goodQty: number, badQty: number, type: string, now: string) {
+  const inspectionId = await createSeedInspection(database, {
     orderId: row.work_order_id,
     operationId: row.operation_id,
     inspectorId: pickInspectorId(row.sequence_no),
@@ -1457,20 +1463,20 @@ function createInspection(database: DatabaseSync, row: ExecutionRow, goodQty: nu
     inspectedAt: now
   });
   if (inspectionId && badQty > 0) {
-    createDefects(database, inspectionId, badQty, row.operation_name);
+    await createDefects(database, inspectionId, badQty, row.operation_name);
   }
 }
 
-function createDefects(database: DatabaseSync, inspectionId: number, badQty: number, operationName: string) {
+async function createDefects(database: Database, inspectionId: number, badQty: number, operationName: string) {
   const defectType = defectForOperation(operationName);
   const disposition = badQty > 4 ? "rework" : badQty > 1 ? "concession" : "scrap";
-  database
+  await database
     .prepare("INSERT INTO mes_quality_defects(inspection_id, defect_type, defect_qty, disposition) VALUES (?, ?, ?, ?)")
     .run(inspectionId, defectType, Math.max(1, badQty), disposition);
 }
 
-function createSeedTrace(
-  database: DatabaseSync,
+async function createSeedTrace(
+  database: Database,
   input: {
     lotNo: string;
     orderId: number;
@@ -1487,7 +1493,7 @@ function createSeedTrace(
     result: string;
   }
 ) {
-  database
+  await database
     .prepare(
       `
       INSERT INTO mes_traceability_records(
@@ -1499,12 +1505,12 @@ function createSeedTrace(
     .run(input.lotNo, input.orderId, input.operationId, input.sequenceNo, input.equipmentLabel, input.operatorId, input.inputQty, input.outputQty, input.goodQty, input.badQty, input.result, input.startedAt, input.endedAt);
 }
 
-function ensureTrace(database: DatabaseSync, row: ExecutionRow, now: string) {
-  const existing = database
+async function ensureTrace(database: Database, row: ExecutionRow, now: string) {
+  const existing = (await database
     .prepare("SELECT id FROM mes_traceability_records WHERE work_order_id = ? AND operation_id = ?")
-    .get(row.work_order_id, row.operation_id) as { id: number } | undefined;
+    .get(row.work_order_id, row.operation_id)) as { id: number } | undefined;
   if (existing) return;
-  createSeedTrace(database, {
+  await createSeedTrace(database, {
     lotNo: row.lot_no,
     orderId: row.work_order_id,
     operationId: row.operation_id,
@@ -1521,19 +1527,19 @@ function ensureTrace(database: DatabaseSync, row: ExecutionRow, now: string) {
   });
 }
 
-function finalizeTrace(database: DatabaseSync, row: ExecutionRow, outputQty: number, goodQty: number, badQty: number, now: string) {
-  const existing = database
+async function finalizeTrace(database: Database, row: ExecutionRow, outputQty: number, goodQty: number, badQty: number, now: string) {
+  const existing = (await database
     .prepare("SELECT id FROM mes_traceability_records WHERE work_order_id = ? AND operation_id = ?")
-    .get(row.work_order_id, row.operation_id) as { id: number } | undefined;
+    .get(row.work_order_id, row.operation_id)) as { id: number } | undefined;
   if (existing) {
-    database
+    await database
       .prepare(
         "UPDATE mes_traceability_records SET output_qty = ?, good_qty = ?, bad_qty = ?, quality_result = ?, ended_at = ? WHERE id = ?"
       )
       .run(outputQty, goodQty, badQty, badQty > Math.max(1, outputQty * 0.04) ? "fail" : "pass", now, existing.id);
     return;
   }
-  createSeedTrace(database, {
+  await createSeedTrace(database, {
     lotNo: row.lot_no,
     orderId: row.work_order_id,
     operationId: row.operation_id,
@@ -1550,30 +1556,30 @@ function finalizeTrace(database: DatabaseSync, row: ExecutionRow, outputQty: num
   });
 }
 
-function pauseExecution(database: DatabaseSync, row: ExecutionRow, reason: string, eventType: string, severity: string, now: string) {
-  database
+async function pauseExecution(database: Database, row: ExecutionRow, reason: string, eventType: string, severity: string, now: string) {
+  await database
     .prepare("UPDATE mes_operation_executions SET status = 'paused', abnormal_flag = 1, pause_reason = ?, updated_at = ? WHERE id = ?")
     .run(reason, now, row.id);
-  database.prepare("UPDATE mes_schedule_tasks SET status = 'interrupted' WHERE work_order_id = ? AND operation_id = ?").run(row.work_order_id, row.operation_id);
-  database.prepare("UPDATE mes_work_orders SET status = 'paused' WHERE id = ?").run(row.work_order_id);
-  createEvent(database, row.work_order_id, row.operation_id, eventType, severity, `${row.work_order_no} ${row.operation_name} ${reason}`, now, false);
+  await database.prepare("UPDATE mes_schedule_tasks SET status = 'interrupted' WHERE work_order_id = ? AND operation_id = ?").run(row.work_order_id, row.operation_id);
+  await database.prepare("UPDATE mes_work_orders SET status = 'paused' WHERE id = ?").run(row.work_order_id);
+  await createEvent(database, row.work_order_id, row.operation_id, eventType, severity, `${row.work_order_no} ${row.operation_name} ${reason}`, now, false);
 }
 
-function createEvent(database: DatabaseSync, workOrderId: number, operationId: number, eventType: string, severity: string, message: string, occurredAt: string, closed: boolean) {
-  const duplicate = database
+async function createEvent(database: Database, workOrderId: number, operationId: number, eventType: string, severity: string, message: string, occurredAt: string, closed: boolean) {
+  const duplicate = (await database
     .prepare("SELECT id FROM mes_execution_events WHERE work_order_id = ? AND operation_id = ? AND event_type = ? AND status = 'open'")
-    .get(workOrderId, operationId, eventType) as { id: number } | undefined;
+    .get(workOrderId, operationId, eventType)) as { id: number } | undefined;
   if (duplicate) return;
   const eventNo = `EV-${formatCompactDate(new Date(occurredAt))}-${Math.random().toString(36).slice(2, 8).toUpperCase()}`;
-  database
+  await database
     .prepare(
       "INSERT OR IGNORE INTO mes_execution_events(event_no, work_order_id, operation_id, event_type, severity, status, message, occurred_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
     )
     .run(eventNo, workOrderId, operationId, eventType, severity, closed ? "closed" : "open", message, occurredAt, closed ? occurredAt : null);
 }
 
-function dailyOutput(database: DatabaseSync) {
-  return database
+async function dailyOutput(database: Database) {
+  return (await database
     .prepare(
       `
       SELECT strftime('%m-%d', reported_at) AS day, SUM(good_qty) AS good, SUM(bad_qty) AS bad
@@ -1583,11 +1589,11 @@ function dailyOutput(database: DatabaseSync) {
       ORDER BY MIN(reported_at)
     `
     )
-    .all() as Array<{ day: string; good: number; bad: number }>;
+    .all()) as Array<{ day: string; good: number; bad: number }>;
 }
 
-function processWip(database: DatabaseSync) {
-  return database
+async function processWip(database: Database) {
+  return (await database
     .prepare(
       `
       SELECT o.name AS operation, SUM(e.planned_qty - e.completed_qty) AS qty
@@ -1599,11 +1605,11 @@ function processWip(database: DatabaseSync) {
       LIMIT 8
     `
     )
-    .all() as Array<{ operation: string; qty: number }>;
+    .all()) as Array<{ operation: string; qty: number }>;
 }
 
-function qualityTrend(database: DatabaseSync) {
-  return database
+async function qualityTrend(database: Database) {
+  return (await database
     .prepare(
       `
       SELECT strftime('%m-%d', reported_at) AS day,
@@ -1614,7 +1620,7 @@ function qualityTrend(database: DatabaseSync) {
       ORDER BY MIN(reported_at)
     `
     )
-    .all() as Array<{ day: string; yield: number }>;
+    .all()) as Array<{ day: string; yield: number }>;
 }
 
 function workOrderQuery(suffix: string) {
@@ -1638,8 +1644,8 @@ function workOrderQuery(suffix: string) {
   `;
 }
 
-function cleanupMes(database: DatabaseSync) {
-  database.prepare("DELETE FROM mes_execution_events WHERE status = 'closed' AND resolved_at < datetime('now', '-90 days')").run();
+async function cleanupMes(database: Database) {
+  await database.prepare("DELETE FROM mes_execution_events WHERE status = 'closed' AND resolved_at < datetime('now', '-90 days')").run();
 }
 
 function plannedTaskStatus(index: number, start: Date, now: Date) {
@@ -1670,8 +1676,8 @@ function defectForOperation(operationName: string) {
   return defectTypes[Math.floor(Math.random() * defectTypes.length)];
 }
 
-function scalar(database: DatabaseSync, sql: string) {
-  const row = database.prepare(sql).get() as { "COUNT(*)": number } | undefined;
+async function scalar(database: Database, sql: string) {
+  const row = (await database.prepare(sql).get()) as { "COUNT(*)": number } | undefined;
   return Number(row?.["COUNT(*)"] ?? 0);
 }
 

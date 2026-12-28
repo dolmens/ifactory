@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { DatabaseSync } from "node:sqlite";
+import type { Database } from "@/lib/database";
 import { db } from "@/lib/db";
 import { chatCompletion, chatCompletionJson, hasModelService } from "@/lib/model-client";
 
@@ -83,7 +83,7 @@ async function streamModelReport(query: string, controller: ReadableStreamDefaul
 
   if (assistant.tool_calls?.length) {
     for (const toolCall of assistant.tool_calls) {
-      const result = executeTool(toolCall);
+      const result = await executeTool(toolCall);
       messages.push({
         role: "tool",
         tool_call_id: toolCall.id,
@@ -136,17 +136,17 @@ async function streamModelReport(query: string, controller: ReadableStreamDefaul
 }
 
 async function callModel(payload: Record<string, unknown>) {
-  return chatCompletionJson(payload as { messages: unknown[] }, "report", MODEL_TOOL_TIMEOUT_MS);
+  return await chatCompletionJson(payload as { messages: unknown[] }, "report", MODEL_TOOL_TIMEOUT_MS);
 }
 
 async function streamLocalReport(query: string, controller: ReadableStreamDefaultController<Uint8Array>) {
-  const database = db();
+  const database = await db();
   const normalized = query.toLowerCase();
   const chunks = normalized.includes("报警")
-    ? formatAlarmStatistics(getAlarmStatistics(database, { timeRange: "last_30_days", groupBy: "device" }), true)
+    ? formatAlarmStatistics(await getAlarmStatistics(database, { timeRange: "last_30_days", groupBy: "device" }), true)
     : normalized.includes("控制") || normalized.includes("规则")
-      ? formatControlSummary(getControlActionSummary(database, { timeRange: "last_30_days" }), true)
-      : formatDeviceStatus(getDeviceStatus(database), true);
+      ? formatControlSummary(await getControlActionSummary(database, { timeRange: "last_30_days" }), true)
+      : formatDeviceStatus(await getDeviceStatus(database), true);
 
   for (const chunk of chunks) {
     controller.enqueue(encoder.encode(chunk));
@@ -249,28 +249,28 @@ function toolSchemas() {
   ];
 }
 
-function executeTool(toolCall: ToolCall) {
+async function executeTool(toolCall: ToolCall) {
   const args = parseArgs(toolCall.function.arguments);
-  const database = db();
+  const database = await db();
 
   switch (toolCall.function.name) {
     case "get_alarm_statistics":
-      return getAlarmStatistics(database, {
+      return await getAlarmStatistics(database, {
         timeRange: stringArg(args.timeRange, "last_30_days"),
         groupBy: stringArg(args.groupBy, "device")
       });
     case "get_alarm_details":
-      return getAlarmDetails(database, {
+      return await getAlarmDetails(database, {
         timeRange: stringArg(args.timeRange, "last_30_days"),
         deviceId: typeof args.deviceId === "string" ? args.deviceId : undefined,
         limit: numberArg(args.limit, 30)
       });
     case "get_device_status":
-      return getDeviceStatus(database, typeof args.area === "string" ? args.area : undefined);
+      return await getDeviceStatus(database, typeof args.area === "string" ? args.area : undefined);
     case "get_control_action_summary":
-      return getControlActionSummary(database, { timeRange: stringArg(args.timeRange, "last_30_days") });
+      return await getControlActionSummary(database, { timeRange: stringArg(args.timeRange, "last_30_days") });
     case "get_tag_trend_summary":
-      return getTagTrendSummary(database, {
+      return await getTagTrendSummary(database, {
         tagId: stringArg(args.tagId, "mill-spindle-load"),
         timeRange: stringArg(args.timeRange, "last_24_hours")
       });
@@ -279,7 +279,7 @@ function executeTool(toolCall: ToolCall) {
   }
 }
 
-function getAlarmStatistics(database: DatabaseSync, options: { timeRange: string; groupBy: string }) {
+async function getAlarmStatistics(database: Database, options: { timeRange: string; groupBy: string }) {
   const where = timeWhere(options.timeRange, "alarms.triggered_at");
   const groupExpr =
     options.groupBy === "alarm_code"
@@ -294,7 +294,7 @@ function getAlarmStatistics(database: DatabaseSync, options: { timeRange: string
         ? "alarms.title"
         : "alarms.severity";
 
-  const rows = database
+  const rows = await database
     .prepare(
       `
       SELECT
@@ -321,7 +321,7 @@ function getAlarmStatistics(database: DatabaseSync, options: { timeRange: string
   };
 }
 
-function getAlarmDetails(database: DatabaseSync, options: { timeRange: string; deviceId?: string; limit: number }) {
+async function getAlarmDetails(database: Database, options: { timeRange: string; deviceId?: string; limit: number }) {
   const where = timeWhere(options.timeRange, "alarms.triggered_at");
   const params = [...where.params];
   const deviceSql = options.deviceId ? " AND alarms.device_id = ?" : "";
@@ -329,7 +329,7 @@ function getAlarmDetails(database: DatabaseSync, options: { timeRange: string; d
     params.push(options.deviceId);
   }
 
-  const rows = database
+  const rows = await database
     .prepare(
       `
       SELECT devices.name AS device_name, alarms.alarm_code, alarms.title, alarms.severity, alarms.status,
@@ -347,16 +347,16 @@ function getAlarmDetails(database: DatabaseSync, options: { timeRange: string; d
   return { reportType: "alarm_details", timeRange: options.timeRange, deviceId: options.deviceId, rows };
 }
 
-function getDeviceStatus(database: DatabaseSync, area?: string) {
+async function getDeviceStatus(database: Database, area?: string) {
   const rows = area
-    ? database.prepare("SELECT * FROM devices WHERE area = ? ORDER BY process_stage, name").all(area)
-    : database.prepare("SELECT * FROM devices ORDER BY area, process_stage, name").all();
+    ? await database.prepare("SELECT * FROM devices WHERE area = ? ORDER BY process_stage, name").all(area)
+    : await database.prepare("SELECT * FROM devices ORDER BY area, process_stage, name").all();
   return { reportType: "device_status", area: area ?? "all", rows };
 }
 
-function getControlActionSummary(database: DatabaseSync, options: { timeRange: string }) {
+async function getControlActionSummary(database: Database, options: { timeRange: string }) {
   const where = timeWhere(options.timeRange, "control_actions.created_at");
-  const rows = database
+  const rows = await database
     .prepare(
       `
       SELECT control_actions.source, control_actions.action_type, devices.name AS device_name,
@@ -373,9 +373,9 @@ function getControlActionSummary(database: DatabaseSync, options: { timeRange: s
   return { reportType: "control_action_summary", timeRange: options.timeRange, rows };
 }
 
-function getTagTrendSummary(database: DatabaseSync, options: { tagId: string; timeRange: string }) {
+async function getTagTrendSummary(database: Database, options: { tagId: string; timeRange: string }) {
   const where = timeWhere(options.timeRange, "tag_readings.recorded_at");
-  const rows = database
+  const rows = await database
     .prepare(
       `
       SELECT tags.name, tags.unit,
@@ -395,7 +395,7 @@ function getTagTrendSummary(database: DatabaseSync, options: { tagId: string; ti
   return { reportType: "tag_trend_summary", timeRange: options.timeRange, tagId: options.tagId, rows };
 }
 
-function formatAlarmStatistics(data: ReturnType<typeof getAlarmStatistics>, localMode: boolean) {
+function formatAlarmStatistics(data: Awaited<ReturnType<typeof getAlarmStatistics>>, localMode: boolean) {
   const rows = data.rows as Array<{
     label: string;
     alarm_count: number;
@@ -423,7 +423,7 @@ function formatAlarmStatistics(data: ReturnType<typeof getAlarmStatistics>, loca
   ].filter(Boolean);
 }
 
-function formatControlSummary(data: ReturnType<typeof getControlActionSummary>, localMode: boolean) {
+function formatControlSummary(data: Awaited<ReturnType<typeof getControlActionSummary>>, localMode: boolean) {
   const rows = data.rows as Array<{ source: string; action_type: string; device_name: string; action_count: number; last_action_at: string }>;
   return [
     `# 最近一个月控制动作统计\n\n`,
@@ -436,7 +436,7 @@ function formatControlSummary(data: ReturnType<typeof getControlActionSummary>, 
   ].filter(Boolean);
 }
 
-function formatDeviceStatus(data: ReturnType<typeof getDeviceStatus>, localMode: boolean) {
+function formatDeviceStatus(data: Awaited<ReturnType<typeof getDeviceStatus>>, localMode: boolean) {
   const rows = data.rows as Array<{
     name: string;
     area: string;

@@ -5,8 +5,8 @@ import { clearAllInjectedFaults, clearInjectedFault, getInjectedFaults, injectFa
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export function GET() {
-  return NextResponse.json({ ok: true, faults: getInjectedFaults(db()) });
+export async function GET() {
+  return NextResponse.json({ ok: true, faults: await getInjectedFaults(await db()) });
 }
 
 export async function POST(request: Request) {
@@ -14,13 +14,13 @@ export async function POST(request: Request) {
   const action = body.action ?? "inject";
 
   if (action === "clear_all") {
-    return NextResponse.json(clearAllInjectedFaults(db()));
+    return NextResponse.json(await clearAllInjectedFaults(await db()));
   }
 
   if (!body.code) {
     return NextResponse.json({ ok: false, message: "故障类型不能为空" }, { status: 400 });
   }
 
-  const result = action === "clear" ? clearInjectedFault(db(), body.code) : injectFault(db(), body.code);
+  const result = action === "clear" ? await clearInjectedFault(await db(), body.code) : await injectFault(await db(), body.code);
   return NextResponse.json(result, { status: result.ok ? 200 : 400 });
 }

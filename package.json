@@ -5,9 +5,16 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "db:migrate": "node --env-file-if-exists=.env.local --import tsx scripts/seed-database.ts --schema-only",
+    "db:seed": "node --env-file-if-exists=.env.local --import tsx scripts/seed-database.ts",
+    "db:reset": "node --env-file-if-exists=.env.local --import tsx scripts/seed-database.ts --reset",
+    "db:reset:local": "node --env-file-if-exists=.env.local --import tsx scripts/seed-database.ts --reset --local",
+    "db:import:turso": "node scripts/import-sqlite-to-turso.mjs",
+    "db:reseed:turso": "npm run db:reset:local && npm run db:import:turso -- --reset"
   },
   "dependencies": {
+    "@libsql/client": "^0.18.0",
     "next": "^16.0.0",
     "react": "^19.0.0",
     "react-dom": "^19.0.0"
@@ -16,6 +23,7 @@
     "@types/node": "^24.0.0",
     "@types/react": "^19.0.0",
     "@types/react-dom": "^19.0.0",
+    "tsx": "^4.23.16",
     "typescript": "^5.9.0"
   }
 }

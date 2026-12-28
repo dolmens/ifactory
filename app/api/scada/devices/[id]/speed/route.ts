@@ -12,6 +12,6 @@ export async function POST(request: Request, context: { params: Promise<{ id: st
     return NextResponse.json({ ok: false, message: "无效速度设定" }, { status: 400 });
   }
 
-  const result = setManualSpeed(db(), id, body.targetSpeedPercent);
+  const result = await setManualSpeed(await db(), id, body.targetSpeedPercent);
   return NextResponse.json(result, { status: result.ok ? 200 : 400 });
 }

@@ -86,6 +86,88 @@ SCADA、MES、ERP 顶部提供 `深色 / 浅色` 主题切换：
 
 主题选择会保存在浏览器本地，再次打开时保持上次选择。
 
+## 数据库配置
+
+项目默认使用本地 SQLite 文件 `data/ifactory.sqlite`。应用启动和首次访问不会自动建表或播种；首次运行前请执行 `npm run db:seed`。初始化脚本复用原有建表和种子逻辑，因此生成的数据时间窗口、仿真状态和清理口径与旧程序一致。
+
+如需切换到 Turso（或其他 libSQL 服务），在 `.env.local` 中配置：
+
+```bash
+TURSO_DATABASE_URL=libsql://your-database-name.turso.io
+TURSO_AUTH_TOKEN=your-auth-token
+```
+
+也可以使用通用变量：
+
+```bash
+DATABASE_URL=libsql://your-database-name.turso.io
+DATABASE_AUTH_TOKEN=your-auth-token
+```
+
+`DATABASE_URL` / `DATABASE_AUTH_TOKEN` 的优先级高于 `TURSO_DATABASE_URL` / `TURSO_AUTH_TOKEN`。未设置远程连接变量时，系统始终回退到本地 SQLite。数据库访问统一经过 `lib/database.ts` 的异步接口，业务模块不直接依赖 `node:sqlite`。
+
+### 初始化本地演示数据
+
+```bash
+# 建表并写入初始演示数据；已有业务数据时会跳过对应模块的种子
+npm run db:seed
+
+# 只创建/更新表结构，不写入演示数据
+npm run db:migrate
+
+# 重置 DATABASE_URL 指向的数据库；远程库不支持通过该命令直接删除重建
+npm run db:reset
+
+# 当 .env.local 配置了 Turso 时，用该命令显式重置本地 SQLite
+npm run db:reset:local
+```
+
+如需恢复旧版本“应用首次访问时自动建表并播种”的行为，可设置 `DATABASE_AUTO_SETUP=true`；此时可用 `DATABASE_AUTO_SEED=false` 只建表、不播种。生产/Vercel 不建议开启启动自动初始化，应提前通过 `db:reseed:turso` 或导入脚本准备数据库。
+
+### 导入演示数据到 Turso
+
+项目内置的 ERP/MES 演示数据较多，不建议在 Vercel Serverless 冷启动时通过网页请求自动播种。先在本地生成完整 SQLite 数据，再批量导入 Turso：
+
+```bash
+npm run db:import:turso -- --reset
+```
+
+`--reset` 会先清空目标 Turso 数据库中的表和视图，再按本地 `data/ifactory.sqlite` 重建结构并批量写入数据，仅用于可重置的演示库。
+
+如果要丢弃本地运行后累积的数据、重新生成初始种子并覆盖 Turso，可执行：
+
+```bash
+npm run db:reseed:turso
+```
+
+### 部署到 Vercel
+
+Vercel 的文件系统是临时的，不能使用运行时生成的本地 SQLite。部署时在 Vercel Environment Variables 中配置：
+
+```bash
+TURSO_DATABASE_URL=libsql://your-database-name.turso.io
+TURSO_AUTH_TOKEN=your-auth-token
+DATABASE_AUTO_SETUP=false
+SCADA_TICK_INTERVAL_MS=0
+MES_TICK_INTERVAL_MS=0
+ERP_TICK_INTERVAL_MS=0
+```
+
+间隔设为 `0` 会关闭对应模块由页面请求触发的自动设备仿真、工单推进、实时订单/MRP 生成和历史清理；手动控制、审批、新增数据等显式写接口仍可使用。需要保留动态演示时不要设为 `0`，或配置更大的间隔。
+
+并确保部署前已经执行过数据导入。建议将 Vercel Function Region 选在与 Turso 数据库相同或更近的区域，以降低每次 SQL 往返延迟。
+
+仿真频率可按模块单独调整，未配置模块变量时使用全局变量：
+
+```bash
+SIMULATION_TICK_INTERVAL_MS=5000
+SCADA_TICK_INTERVAL_MS=5000
+MES_TICK_INTERVAL_MS=10000
+ERP_TICK_INTERVAL_MS=60000
+```
+
+`DEMO_AUTO_SIMULATION=false` 仍可作为兼容旧配置的全局关闭开关；但模块间隔为 `0` 时优先级最高。
+
 ## 本地运行
 
 ### 环境要求
@@ -102,6 +184,9 @@ npm install
 ### 启动开发服务
 
 ```bash
+# 首次运行先执行初始化；已有 data/ifactory.sqlite 可跳过
+npm run db:seed
+
 npm run dev
 ```
 
@@ -146,10 +231,11 @@ app/
   theme-toggle.tsx 主题切换组件
 
 lib/
+  database.ts         SQLite/Turso(libSQL) 统一异步数据库适配层
   simulation.ts       SCADA 仿真逻辑
   mes-simulation.ts   MES 仿真逻辑
   erp-simulation.ts   ERP 仿真逻辑
-  db.ts               本地 SQLite 数据访问
+  db.ts               数据库初始化、种子数据与 SCADA 查询
   *-types.ts          业务类型定义
 
 docs/

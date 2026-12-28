@@ -1,4 +1,4 @@
-import { DatabaseSync } from "node:sqlite";
+import type { Database } from "./database";
 import { chatCompletionJson, hasModelService } from "./model-client";
 import type { ErpAiAgent, ErpAiDecision, ErpAiDecisionLine } from "./erp-types";
 
@@ -73,8 +73,8 @@ type WorkflowAgentDefinition =
 
 const POLICY_STATE_KEY = "ai_purchase_decision_fingerprint";
 
-export function initializeErpAiSchema(database: DatabaseSync) {
-  database.exec(`
+export async function initializeErpAiSchema(database: Database) {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS erp_ai_decisions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       decision_no TEXT NOT NULL UNIQUE,
@@ -135,67 +135,66 @@ export function initializeErpAiSchema(database: DatabaseSync) {
 
     CREATE INDEX IF NOT EXISTS idx_erp_ai_agent_runs_agent_time ON erp_ai_agent_runs(agent_id, created_at);
   `);
-  addColumnIfMissing(database, "erp_ai_agents", "action_type", "TEXT NOT NULL DEFAULT 'create_purchase_order_draft_proposal'");
+  await addColumnIfMissing(database, "erp_ai_agents", "action_type", "TEXT NOT NULL DEFAULT 'create_purchase_order_draft_proposal'");
 }
 
-export async function evaluatePurchaseAiDecision(database: DatabaseSync, options: PurchaseAgentPolicy = {}) {
-  const context = buildPurchaseDecisionContext(database, options);
+export async function evaluatePurchaseAiDecision(database: Database, options: PurchaseAgentPolicy = {}) {
+  const context = await buildPurchaseDecisionContext(database, options);
   if (!context.candidates.length) {
     return;
   }
 
   const fingerprint = context.fingerprint;
-  if (shouldSkipFingerprint(database, fingerprint, options.force ?? false)) {
+  if (await shouldSkipFingerprint(database, fingerprint, options.force ?? false)) {
     return;
   }
 
-  markFingerprintAttempt(database, fingerprint);
+  await markFingerprintAttempt(database, fingerprint);
   let proposal: PurchaseDecisionProposal;
   try {
     proposal = hasModelService("decision")
       ? await askModelForPurchaseDecision(context)
       : buildLocalFallbackProposal(context);
   } catch (error) {
-    saveFailedDecision(database, context, error);
+    await saveFailedDecision(database, context, error);
     return;
   }
 
-  const validated = validateProposal(context, proposal);
+  const validated = await validateProposal(context, proposal);
   if (!validated) {
-    saveSkippedDecision(database, context, proposal);
+    await saveSkippedDecision(database, context, proposal);
     return;
   }
 
-  savePendingDecision(database, context, validated);
+  await savePendingDecision(database, context, validated);
 }
 
-export function getErpAiAgents(database: DatabaseSync): ErpAiAgent[] {
-  ensureDefaultPurchaseAgent(database);
-  return database.prepare(`
+export async function getErpAiAgents(database: Database): Promise<ErpAiAgent[]> {
+  return (await database.prepare(`
     SELECT *
     FROM erp_ai_agents
     ORDER BY CASE status WHEN 'running' THEN 1 WHEN 'error' THEN 2 ELSE 3 END, id
-  `).all() as ErpAiAgent[];
+  `).all()) as ErpAiAgent[];
 }
 
-export function createErpAiAgentFromText(database: DatabaseSync, sourceText: string) {
-  const definition = parseWorkflowAgentDefinition(sourceText);
+export async function createErpAiAgentFromText(database: Database, sourceText: string) {
+  const definition = await parseWorkflowAgentDefinition(sourceText);
   if (!definition.ok) {
     return definition;
   }
 
   const now = new Date().toISOString();
-  const existing = database.prepare("SELECT id FROM erp_ai_agents WHERE action_type = ? AND created_from = ?").get(definition.action_type, sourceText) as { id: number } | undefined;
+  const existing = (await database.prepare("SELECT id FROM erp_ai_agents WHERE action_type = ? AND created_from = ?").get(definition.action_type, sourceText)) as { id: number } | undefined;
   if (existing) {
     return { ok: true, id: existing.id, message: "智能体已在列表中" };
   }
 
   const id = Number(
-    database.prepare(`
+    (await database.prepare(`
       INSERT INTO erp_ai_agents(agent_no, name, module, agent_type, action_type, status, trigger_type, scope_json, strategy_json, steps_json, created_from, last_run_at, last_result, created_at, updated_at)
       VALUES (?, ?, 'ERP', 'workflow', ?, 'running', ?, ?, ?, ?, ?, NULL, '已创建，等待触发或手动运行', ?, ?)
     `).run(
-      nextAgentNo(database),
+      await nextAgentNo(database),
       definition.name,
       definition.action_type,
       definition.trigger_type,
@@ -205,36 +204,36 @@ export function createErpAiAgentFromText(database: DatabaseSync, sourceText: str
       sourceText,
       now,
       now
-    ).lastInsertRowid
+    )).lastInsertRowid
   );
 
   return { ok: true, id, message: "智能体已加入列表" };
 }
 
-export async function runEnabledErpAiAgents(database: DatabaseSync) {
-  const agents = getErpAiAgents(database).filter((agent) => agent.status === "running");
+export async function runEnabledErpAiAgents(database: Database) {
+  const agents = (await getErpAiAgents(database)).filter((agent) => agent.status === "running");
   for (const agent of agents) {
-    if (shouldRunAgent(agent, false)) {
+    if (await shouldRunAgent(agent, false)) {
       await runErpAiAgent(database, agent.id, { force: false });
     }
   }
 }
 
-export async function runErpAiAgent(database: DatabaseSync, id: number, options: { force?: boolean } = {}) {
-  const agent = database.prepare("SELECT * FROM erp_ai_agents WHERE id = ?").get(id) as ErpAiAgent | undefined;
+export async function runErpAiAgent(database: Database, id: number, options: { force?: boolean } = {}) {
+  const agent = (await database.prepare("SELECT * FROM erp_ai_agents WHERE id = ?").get(id)) as ErpAiAgent | undefined;
   if (!agent) return { ok: false, message: "智能体不存在" };
   if (agent.status !== "running" && !options.force) return { ok: false, message: "智能体未启动" };
   const actionType = agent.action_type ?? inferActionType(agent);
 
   if (actionType === "generate_report") {
-    const result = runReportAgent(database, agent);
-    database.prepare("UPDATE erp_ai_agents SET last_run_at = ?, last_result = ?, updated_at = ? WHERE id = ?").run(new Date().toISOString(), result.message, new Date().toISOString(), id);
+    const result = await runReportAgent(database, agent);
+    await database.prepare("UPDATE erp_ai_agents SET last_run_at = ?, last_result = ?, updated_at = ? WHERE id = ?").run(new Date().toISOString(), result.message, new Date().toISOString(), id);
     return result;
   }
 
   const strategy = safeJson(agent.strategy_json) as { shortage_within_days?: number; max_order_amount?: number; supplier_rating?: "A" | "B" | "C" };
   const scope = safeJson(agent.scope_json) as { item_type?: string };
-  const before = count(database, "erp_ai_decisions");
+  const before = await count(database, "erp_ai_decisions");
   await evaluatePurchaseAiDecision(database, {
     agentId: agent.id,
     agentName: agent.name,
@@ -244,32 +243,32 @@ export async function runErpAiAgent(database: DatabaseSync, id: number, options:
     maxOrderAmount: strategy.max_order_amount ?? 200_000,
     force: options.force
   });
-  const after = count(database, "erp_ai_decisions");
+  const after = await count(database, "erp_ai_decisions");
   const result = after > before ? "已生成新的辅助决策建议" : "本次运行未生成新建议";
-  database.prepare("UPDATE erp_ai_agents SET last_run_at = ?, last_result = ?, updated_at = ? WHERE id = ?").run(new Date().toISOString(), result, new Date().toISOString(), id);
+  await database.prepare("UPDATE erp_ai_agents SET last_run_at = ?, last_result = ?, updated_at = ? WHERE id = ?").run(new Date().toISOString(), result, new Date().toISOString(), id);
   return { ok: true, message: result };
 }
 
-export function setErpAiAgentStatus(database: DatabaseSync, id: number, status: "running" | "paused") {
-  const existing = database.prepare("SELECT id FROM erp_ai_agents WHERE id = ?").get(id);
+export async function setErpAiAgentStatus(database: Database, id: number, status: "running" | "paused") {
+  const existing = await database.prepare("SELECT id FROM erp_ai_agents WHERE id = ?").get(id);
   if (!existing) return { ok: false, message: "智能体不存在" };
-  database.prepare("UPDATE erp_ai_agents SET status = ?, updated_at = ? WHERE id = ?").run(status, new Date().toISOString(), id);
+  await database.prepare("UPDATE erp_ai_agents SET status = ?, updated_at = ? WHERE id = ?").run(status, new Date().toISOString(), id);
   return { ok: true };
 }
 
-export function getErpAiDecisions(database: DatabaseSync): ErpAiDecision[] {
-  const rows = database.prepare(`
+export async function getErpAiDecisions(database: Database): Promise<ErpAiDecision[]> {
+  const rows = (await database.prepare(`
     SELECT *
     FROM erp_ai_decisions
     ORDER BY CASE status WHEN 'pending' THEN 1 WHEN 'failed' THEN 2 WHEN 'skipped' THEN 3 WHEN 'executed' THEN 4 ELSE 5 END,
       created_at DESC
     LIMIT 20
-  `).all() as Array<Omit<ErpAiDecision, "lines">>;
+  `).all()) as Array<Omit<ErpAiDecision, "lines">>;
   return rows.map((row) => ({ ...row, lines: proposalLines(row.proposal_json) }));
 }
 
-export function approveErpAiDecision(database: DatabaseSync, id: number) {
-  const decision = database.prepare("SELECT * FROM erp_ai_decisions WHERE id = ?").get(id) as Omit<ErpAiDecision, "lines"> | undefined;
+export async function approveErpAiDecision(database: Database, id: number) {
+  const decision = (await database.prepare("SELECT * FROM erp_ai_decisions WHERE id = ?").get(id)) as Omit<ErpAiDecision, "lines"> | undefined;
   if (!decision) {
     return { ok: false, message: "决策不存在" };
   }
@@ -278,65 +277,60 @@ export function approveErpAiDecision(database: DatabaseSync, id: number) {
   }
 
   const proposal = parseProposalJson(decision.proposal_json);
-  const supplier = supplierById(database, proposal.supplier_id);
+  const supplier = await supplierById(database, proposal.supplier_id);
   if (!supplier || !proposal.lines.length) {
     return { ok: false, message: "决策草案数据无效" };
   }
 
   const now = new Date().toISOString();
-  const poNo = nextPurchaseOrderNo(database);
+  const poNo = await nextPurchaseOrderNo(database);
   let orderId = 0;
   let total = 0;
-  database.exec("BEGIN");
-  try {
+  await database.transaction(async (tx) => {
     orderId = Number(
-      database
+      (await tx
         .prepare("INSERT INTO erp_purchase_orders(purchase_order_no, supplier_id, order_date, expected_date, status, currency, total_amount, paid_amount, created_at) VALUES (?, ?, ?, ?, 'draft', 'CNY', 0, 0, ?)")
-        .run(poNo, supplier.id, now, proposal.expected_date, now).lastInsertRowid
+        .run(poNo, supplier.id, now, proposal.expected_date, now)).lastInsertRowid
     );
 
-    const insertLine = database.prepare("INSERT INTO erp_purchase_order_lines(purchase_order_id, item_id, qty_ordered, qty_received, unit_price, line_amount, status) VALUES (?, ?, ?, 0, ?, ?, 'open')");
+    const insertLine = tx.prepare("INSERT INTO erp_purchase_order_lines(purchase_order_id, item_id, qty_ordered, qty_received, unit_price, line_amount, status) VALUES (?, ?, ?, 0, ?, ?, 'open')");
     for (const line of proposal.lines) {
       const amount = round(line.qty * line.unit_price, 2);
       total += amount;
-      insertLine.run(orderId, line.item_id, line.qty, line.unit_price, amount);
+      await insertLine.run(orderId, line.item_id, line.qty, line.unit_price, amount);
     }
-    database.prepare("UPDATE erp_purchase_orders SET total_amount = ? WHERE id = ?").run(round(total, 2), orderId);
-    database
+    await tx.prepare("UPDATE erp_purchase_orders SET total_amount = ? WHERE id = ?").run(round(total, 2), orderId);
+    await tx
       .prepare("UPDATE erp_ai_decisions SET status = 'executed', result_json = ?, decided_at = ? WHERE id = ?")
       .run(JSON.stringify({ purchase_order_id: orderId, purchase_order_no: poNo, total_amount: round(total, 2) }), now, id);
-    database.exec("COMMIT");
-  } catch (error) {
-    database.exec("ROLLBACK");
-    throw error;
-  }
+  });
 
   return { ok: true, purchaseOrderNo: poNo };
 }
 
-export function rejectErpAiDecision(database: DatabaseSync, id: number) {
-  const decision = database.prepare("SELECT status FROM erp_ai_decisions WHERE id = ?").get(id) as { status: string } | undefined;
+export async function rejectErpAiDecision(database: Database, id: number) {
+  const decision = (await database.prepare("SELECT status FROM erp_ai_decisions WHERE id = ?").get(id)) as { status: string } | undefined;
   if (!decision) {
     return { ok: false, message: "决策不存在" };
   }
   if (decision.status !== "pending") {
     return { ok: false, message: "该决策已处理" };
   }
-  database.prepare("UPDATE erp_ai_decisions SET status = 'rejected', decided_at = ? WHERE id = ?").run(new Date().toISOString(), id);
+  await database.prepare("UPDATE erp_ai_decisions SET status = 'rejected', decided_at = ? WHERE id = ?").run(new Date().toISOString(), id);
   return { ok: true };
 }
 
-export function resetErpAiDecisionThrottle(database: DatabaseSync) {
-  database.prepare("DELETE FROM erp_simulation_state WHERE key = ?").run(POLICY_STATE_KEY);
+export async function resetErpAiDecisionThrottle(database: Database) {
+  await database.prepare("DELETE FROM erp_simulation_state WHERE key = ?").run(POLICY_STATE_KEY);
 }
 
-function buildPurchaseDecisionContext(database: DatabaseSync, options: PurchaseAgentPolicy) {
+async function buildPurchaseDecisionContext(database: Database, options: PurchaseAgentPolicy) {
   const maxOrderAmount = options.maxOrderAmount ?? 500_000;
-  const candidates = purchaseCandidates(database, options);
+  const candidates = await purchaseCandidates(database, options);
   const fingerprint = candidates
     .map((item) => `${item.item_id}:${Math.round(item.shortage_qty)}:${Math.round(item.suggested_order_qty)}:${Math.round(item.incoming_qty)}`)
     .join("|") + `|${options.agentId ?? "default"}:${maxOrderAmount}:${options.supplierRating ?? "any"}:${options.shortageWithinDays ?? "all"}`;
-  const overview = database.prepare(`
+  const overview = await database.prepare(`
     SELECT
       (SELECT COALESCE(SUM(amount - paid_amount), 0) FROM erp_ap_invoices WHERE status IN ('open', 'partial', 'overdue')) AS ap_balance,
       (SELECT COALESCE(SUM(amount - paid_amount), 0) FROM erp_ap_invoices WHERE status = 'overdue') AS overdue_ap,
@@ -361,11 +355,11 @@ function buildPurchaseDecisionContext(database: DatabaseSync, options: PurchaseA
   };
 }
 
-function purchaseCandidates(database: DatabaseSync, options: PurchaseAgentPolicy): CandidateContext[] {
+async function purchaseCandidates(database: Database, options: PurchaseAgentPolicy): Promise<CandidateContext[]> {
   const latestDueDate = options.shortageWithinDays ? addDays(new Date(), options.shortageWithinDays).toISOString() : null;
   const itemTypeFilter = options.itemType ? "AND i.item_type = ?" : "";
   const itemTypeParams = options.itemType ? [options.itemType] : [];
-  const directRows = database.prepare(`
+  const directRows = (await database.prepare(`
     SELECT ms.item_id, i.item_code, i.name AS item_name, i.item_type, i.unit, i.standard_cost,
       i.safety_stock, i.reorder_point, ms.demand_qty, ms.on_hand_qty, ms.incoming_qty,
       ms.shortage_qty, ms.suggested_order_qty, ms.suggested_due_date
@@ -378,9 +372,9 @@ function purchaseCandidates(database: DatabaseSync, options: PurchaseAgentPolicy
       ${latestDueDate ? "AND ms.suggested_due_date <= ?" : ""}
     ORDER BY ms.shortage_qty DESC, ms.suggested_order_qty DESC
     LIMIT 6
-  `).all(...itemTypeParams, ...(latestDueDate ? [latestDueDate] : [])) as Array<Omit<CandidateContext, "compatible_category" | "supplier_candidates" | "open_purchase_orders" | "sales_drivers">>;
+  `).all(...itemTypeParams, ...(latestDueDate ? [latestDueDate] : []))) as Array<Omit<CandidateContext, "compatible_category" | "supplier_candidates" | "open_purchase_orders" | "sales_drivers">>;
 
-  const componentRows = database.prepare(`
+  const componentRows = (await database.prepare(`
     SELECT component.id AS item_id, component.item_code, component.name AS item_name, component.item_type,
       component.unit, component.standard_cost, component.safety_stock, component.reorder_point,
       ROUND(SUM(ms.suggested_order_qty * bl.qty_per * (1 + bl.scrap_rate)), 1) AS demand_qty,
@@ -401,7 +395,7 @@ function purchaseCandidates(database: DatabaseSync, options: PurchaseAgentPolicy
       ${options.itemType ? "AND component.item_type = ?" : ""}
       ${latestDueDate ? "AND ms.suggested_due_date <= ?" : ""}
     GROUP BY component.id
-  `).all(...(options.itemType ? [options.itemType] : []), ...(latestDueDate ? [latestDueDate] : [])) as Array<Omit<CandidateContext, "shortage_qty" | "suggested_order_qty" | "compatible_category" | "supplier_candidates" | "open_purchase_orders" | "sales_drivers">>;
+  `).all(...(options.itemType ? [options.itemType] : []), ...(latestDueDate ? [latestDueDate] : []))) as Array<Omit<CandidateContext, "shortage_qty" | "suggested_order_qty" | "compatible_category" | "supplier_candidates" | "open_purchase_orders" | "sales_drivers">>;
 
   const rows = [...directRows];
   for (const row of componentRows) {
@@ -416,29 +410,35 @@ function purchaseCandidates(database: DatabaseSync, options: PurchaseAgentPolicy
 
   const merged = new Map<number, Omit<CandidateContext, "compatible_category" | "supplier_candidates" | "open_purchase_orders" | "sales_drivers">>();
   for (const row of rows) {
-    const current = merged.get(row.item_id);
+    const current = await merged.get(row.item_id);
     if (!current || row.shortage_qty > current.shortage_qty) {
       merged.set(row.item_id, row);
     }
   }
 
-  const suppliers = suppliersSnapshot(database);
-  return Array.from(merged.values()).sort((a, b) => b.shortage_qty - a.shortage_qty).slice(0, 6).map((row) => {
-    const category = compatibleCategory(row.item_code, row.item_name);
-    const rated = options.supplierRating ? suppliers.filter((supplier) => supplier.rating === options.supplierRating) : suppliers;
-    const matched = rated.filter((supplier) => supplier.category === category);
-    return {
-      ...row,
-      compatible_category: category,
-      supplier_candidates: (matched.length ? matched : rated).slice(0, 5),
-      open_purchase_orders: openPurchaseOrders(database, row.item_id),
-      sales_drivers: salesDrivers(database, row.item_id)
-    };
-  }).filter((candidate) => candidate.supplier_candidates.length);
+  const suppliers = await suppliersSnapshot(database);
+  const candidates = await Promise.all(
+    Array.from(merged.values())
+      .sort((a, b) => b.shortage_qty - a.shortage_qty)
+      .slice(0, 6)
+      .map(async (row) => {
+        const category = compatibleCategory(row.item_code, row.item_name);
+        const rated = options.supplierRating ? suppliers.filter((supplier) => supplier.rating === options.supplierRating) : suppliers;
+        const matched = rated.filter((supplier) => supplier.category === category);
+        return {
+          ...row,
+          compatible_category: category,
+          supplier_candidates: (matched.length ? matched : rated).slice(0, 5),
+          open_purchase_orders: await openPurchaseOrders(database, row.item_id),
+          sales_drivers: await salesDrivers(database, row.item_id)
+        };
+      })
+  );
+  return candidates.filter((candidate) => candidate.supplier_candidates.length);
 }
 
-function suppliersSnapshot(database: DatabaseSync): SupplierContext[] {
-  return database.prepare(`
+async function suppliersSnapshot(database: Database): Promise<SupplierContext[]> {
+  return (await database.prepare(`
     SELECT s.*,
       COALESCE(SUM(po.total_amount), 0) AS purchase_amount,
       COALESCE((SELECT SUM(amount - paid_amount) FROM erp_ap_invoices ap WHERE ap.supplier_id = s.id AND ap.status IN ('open', 'partial', 'overdue')), 0) AS ap_balance,
@@ -448,11 +448,11 @@ function suppliersSnapshot(database: DatabaseSync): SupplierContext[] {
     WHERE s.status = 'active'
     GROUP BY s.id
     ORDER BY CASE s.rating WHEN 'A' THEN 1 WHEN 'B' THEN 2 ELSE 3 END, s.lead_time_days, overdue_orders
-  `).all() as SupplierContext[];
+  `).all()) as SupplierContext[];
 }
 
-function openPurchaseOrders(database: DatabaseSync, itemId: number) {
-  return database.prepare(`
+async function openPurchaseOrders(database: Database, itemId: number) {
+  return (await database.prepare(`
     SELECT po.purchase_order_no, s.name AS supplier_name, po.expected_date, po.status,
       ROUND(SUM(pol.qty_ordered - pol.qty_received), 1) AS open_qty
     FROM erp_purchase_order_lines pol
@@ -463,11 +463,11 @@ function openPurchaseOrders(database: DatabaseSync, itemId: number) {
     HAVING open_qty > 0
     ORDER BY po.expected_date
     LIMIT 8
-  `).all(itemId) as Array<{ purchase_order_no: string; supplier_name: string; expected_date: string; status: string; open_qty: number }>;
+  `).all(itemId)) as Array<{ purchase_order_no: string; supplier_name: string; expected_date: string; status: string; open_qty: number }>;
 }
 
-function salesDrivers(database: DatabaseSync, componentItemId: number) {
-  return database.prepare(`
+async function salesDrivers(database: Database, componentItemId: number) {
+  return (await database.prepare(`
     SELECT so.sales_order_no, c.name AS customer_name, so.required_date, parent.name AS product_name,
       ROUND(SUM((sol.qty_ordered - sol.qty_shipped) * bl.qty_per * (1 + bl.scrap_rate)), 1) AS open_qty
     FROM erp_bom_lines bl
@@ -482,10 +482,10 @@ function salesDrivers(database: DatabaseSync, componentItemId: number) {
     GROUP BY so.id, parent.id
     ORDER BY so.required_date
     LIMIT 6
-  `).all(componentItemId) as Array<{ sales_order_no: string; customer_name: string; required_date: string; product_name: string; open_qty: number }>;
+  `).all(componentItemId)) as Array<{ sales_order_no: string; customer_name: string; required_date: string; product_name: string; open_qty: number }>;
 }
 
-async function askModelForPurchaseDecision(context: ReturnType<typeof buildPurchaseDecisionContext>): Promise<PurchaseDecisionProposal> {
+async function askModelForPurchaseDecision(context: Awaited<ReturnType<typeof buildPurchaseDecisionContext>>): Promise<PurchaseDecisionProposal> {
   const payload = await chatCompletionJson({
     stream: false,
     messages: [
@@ -522,7 +522,7 @@ async function askModelForPurchaseDecision(context: ReturnType<typeof buildPurch
   return parseModelJson(content);
 }
 
-function validateProposal(context: ReturnType<typeof buildPurchaseDecisionContext>, proposal: PurchaseDecisionProposal) {
+async function validateProposal(context: Awaited<ReturnType<typeof buildPurchaseDecisionContext>>, proposal: PurchaseDecisionProposal) {
   if (proposal.action !== "create_purchase_draft" || proposal.confidence < 0.5) {
     return null;
   }
@@ -533,7 +533,7 @@ function validateProposal(context: ReturnType<typeof buildPurchaseDecisionContex
   const candidateMap = new Map(context.candidates.map((candidate) => [candidate.item_id, candidate]));
   const lines: ErpAiDecisionLine[] = [];
   for (const rawLine of proposal.lines ?? []) {
-    const candidate = candidateMap.get(rawLine.item_id);
+    const candidate = await candidateMap.get(rawLine.item_id);
     if (!candidate) continue;
     if (!candidate.supplier_candidates.some((item) => item.id === supplier.id)) {
       return null;
@@ -568,14 +568,14 @@ function validateProposal(context: ReturnType<typeof buildPurchaseDecisionContex
   };
 }
 
-function savePendingDecision(database: DatabaseSync, context: ReturnType<typeof buildPurchaseDecisionContext>, proposal: NonNullable<ReturnType<typeof validateProposal>>) {
+async function savePendingDecision(database: Database, context: Awaited<ReturnType<typeof buildPurchaseDecisionContext>>, proposal: NonNullable<Awaited<ReturnType<typeof validateProposal>>>) {
   const now = new Date().toISOString();
-  database.prepare(`
+  await database.prepare(`
     INSERT INTO erp_ai_decisions(decision_no, decision_type, status, title, summary, reason, risk, confidence,
       supplier_id, supplier_name, estimated_amount, evidence_json, proposal_json, result_json, fingerprint, created_at, decided_at)
     VALUES (?, 'purchase_replenishment', 'pending', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, NULL)
   `).run(
-    nextDecisionNo(database),
+    await nextDecisionNo(database),
     proposal.title || "AI 采购补货建议",
     proposal.summary || "AI 根据库存、MRP 和供应商信息生成采购草案建议。",
     proposal.reason || "MRP 缺口和库存风险需要采购复核。",
@@ -591,14 +591,14 @@ function savePendingDecision(database: DatabaseSync, context: ReturnType<typeof 
   );
 }
 
-function saveSkippedDecision(database: DatabaseSync, context: ReturnType<typeof buildPurchaseDecisionContext>, proposal: PurchaseDecisionProposal) {
+async function saveSkippedDecision(database: Database, context: Awaited<ReturnType<typeof buildPurchaseDecisionContext>>, proposal: PurchaseDecisionProposal) {
   const now = new Date().toISOString();
-  database.prepare(`
+  await database.prepare(`
     INSERT INTO erp_ai_decisions(decision_no, decision_type, status, title, summary, reason, risk, confidence,
       supplier_id, supplier_name, estimated_amount, evidence_json, proposal_json, result_json, fingerprint, created_at, decided_at)
     VALUES (?, 'purchase_replenishment', 'skipped', ?, ?, ?, ?, ?, NULL, NULL, 0, ?, ?, NULL, ?, ?, ?)
   `).run(
-    nextDecisionNo(database),
+    await nextDecisionNo(database),
     proposal.title || "AI 暂不采购判断",
     proposal.summary || "AI 判断当前候选不适合立即生成采购草案。",
     proposal.reason || "候选数据未通过采购决策校验。",
@@ -612,16 +612,16 @@ function saveSkippedDecision(database: DatabaseSync, context: ReturnType<typeof 
   );
 }
 
-function saveFailedDecision(database: DatabaseSync, context: ReturnType<typeof buildPurchaseDecisionContext>, error: unknown) {
+async function saveFailedDecision(database: Database, context: Awaited<ReturnType<typeof buildPurchaseDecisionContext>>, error: unknown) {
   const now = new Date().toISOString();
   const message = error instanceof Error ? error.message : "未知错误";
-  database.prepare(`
+  await database.prepare(`
     INSERT INTO erp_ai_decisions(decision_no, decision_type, status, title, summary, reason, risk, confidence,
       supplier_id, supplier_name, estimated_amount, evidence_json, proposal_json, result_json, fingerprint, created_at, decided_at)
     VALUES (?, 'purchase_replenishment', 'failed', 'AI 采购决策未完成', ?, ?, '请检查模型服务配置或稍后重试。', 0,
       NULL, NULL, 0, ?, ?, ?, ?, ?, ?)
   `).run(
-    nextDecisionNo(database),
+    await nextDecisionNo(database),
     "模型服务返回异常，系统已保留本次库存/MRP 上下文。",
     message,
     JSON.stringify(context),
@@ -633,16 +633,16 @@ function saveFailedDecision(database: DatabaseSync, context: ReturnType<typeof b
   );
 }
 
-function shouldSkipFingerprint(database: DatabaseSync, fingerprint: string, force: boolean) {
+async function shouldSkipFingerprint(database: Database, fingerprint: string, force: boolean) {
   if (!fingerprint) return true;
-  const pending = database.prepare(`
+  const pending = await database.prepare(`
     SELECT id FROM erp_ai_decisions
     WHERE decision_type = 'purchase_replenishment' AND status = 'pending'
     LIMIT 1
   `).get();
   if (pending) return true;
   if (force) return false;
-  const recentFailed = database.prepare(`
+  const recentFailed = await database.prepare(`
     SELECT id FROM erp_ai_decisions
     WHERE decision_type = 'purchase_replenishment'
       AND status = 'failed'
@@ -650,7 +650,7 @@ function shouldSkipFingerprint(database: DatabaseSync, fingerprint: string, forc
     LIMIT 1
   `).get(new Date(Date.now() - 5 * 60_000).toISOString());
   if (recentFailed) return true;
-  const existing = database.prepare(`
+  const existing = await database.prepare(`
     SELECT id FROM erp_ai_decisions
     WHERE fingerprint = ? AND decision_type = 'purchase_replenishment'
       AND status IN ('pending', 'executed', 'rejected', 'skipped')
@@ -658,7 +658,7 @@ function shouldSkipFingerprint(database: DatabaseSync, fingerprint: string, forc
     LIMIT 1
   `).get(fingerprint);
   if (existing) return true;
-  const state = database.prepare("SELECT value_json FROM erp_simulation_state WHERE key = ?").get(POLICY_STATE_KEY) as { value_json: string } | undefined;
+  const state = (await database.prepare("SELECT value_json FROM erp_simulation_state WHERE key = ?").get(POLICY_STATE_KEY)) as { value_json: string } | undefined;
   if (!state) return false;
   try {
     const parsed = JSON.parse(state.value_json) as { fingerprint?: string; attempted_at?: string };
@@ -668,15 +668,15 @@ function shouldSkipFingerprint(database: DatabaseSync, fingerprint: string, forc
   }
 }
 
-function markFingerprintAttempt(database: DatabaseSync, fingerprint: string) {
-  database.prepare(`
+async function markFingerprintAttempt(database: Database, fingerprint: string) {
+  await database.prepare(`
     INSERT INTO erp_simulation_state(key, value_json, updated_at)
     VALUES (?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
   `).run(POLICY_STATE_KEY, JSON.stringify({ fingerprint, attempted_at: new Date().toISOString() }), new Date().toISOString());
 }
 
-function buildLocalFallbackProposal(context: ReturnType<typeof buildPurchaseDecisionContext>): PurchaseDecisionProposal {
+function buildLocalFallbackProposal(context: Awaited<ReturnType<typeof buildPurchaseDecisionContext>>): PurchaseDecisionProposal {
   const candidate = context.candidates[0];
   const supplier = candidate.supplier_candidates[0];
   return {
@@ -692,15 +692,15 @@ function buildLocalFallbackProposal(context: ReturnType<typeof buildPurchaseDeci
   };
 }
 
-function ensureDefaultPurchaseAgent(database: DatabaseSync) {
-  const existing = database.prepare("SELECT id FROM erp_ai_agents LIMIT 1").get();
+export async function ensureDefaultPurchaseAgent(database: Database) {
+  const existing = await database.prepare("SELECT id FROM erp_ai_agents LIMIT 1").get();
   if (existing) return;
   const now = new Date().toISOString();
-  database.prepare(`
+  await database.prepare(`
     INSERT INTO erp_ai_agents(agent_no, name, module, agent_type, action_type, status, trigger_type, scope_json, strategy_json, steps_json, created_from, last_run_at, last_result, created_at, updated_at)
     VALUES (?, '采购补货智能体', 'ERP', 'workflow', 'create_purchase_order_draft_proposal', 'running', 'inventory_changed + mrp_updated', ?, ?, ?, 'system_builtin', NULL, '内置智能体已启用', ?, ?)
   `).run(
-    nextAgentNo(database),
+    await nextAgentNo(database),
     JSON.stringify({ item_type: "raw", item_type_label: "原材料" }),
     JSON.stringify({ shortage_within_days: 7, supplier_rating: "A", max_order_amount: 200_000, approval_required: true }),
     JSON.stringify(purchaseAgentSteps()),
@@ -709,23 +709,23 @@ function ensureDefaultPurchaseAgent(database: DatabaseSync) {
   );
 }
 
-function parseWorkflowAgentDefinition(sourceText: string): WorkflowAgentDefinition {
+async function parseWorkflowAgentDefinition(sourceText: string): Promise<WorkflowAgentDefinition> {
   if (/(报表|报告|统计|分析)/.test(sourceText) && /(每天|每周|每月|早上|上午|下午|晚上|定时|周期)/.test(sourceText)) {
-    return parseReportAgentDefinition(sourceText);
+    return await parseReportAgentDefinition(sourceText);
   }
-  return parsePurchaseAgentDefinition(sourceText);
+  return await parsePurchaseAgentDefinition(sourceText);
 }
 
-function parsePurchaseAgentDefinition(sourceText: string): WorkflowAgentDefinition {
+async function parsePurchaseAgentDefinition(sourceText: string): Promise<WorkflowAgentDefinition> {
   const isPurchase = /(采购|供应商|缺货|缺料|MRP|库存|物料|原材料)/i.test(sourceText);
   if (!isPurchase) {
     return { ok: false, message: "当前无法识别可执行动作，请描述要生成报表还是生成采购草案建议" };
   }
-  const amountMatch = /(不超过|以内|上限|小于|<=?)\s*(\d+(?:\.\d+)?)\s*(万|元)?/.exec(sourceText);
+  const amountMatch = await /(不超过|以内|上限|小于|<=?)\s*(\d+(?:\.\d+)?)\s*(万|元)?/.exec(sourceText);
   if (!amountMatch) {
     return { ok: false, message: "请补充采购金额上限" };
   }
-  const dayMatch = /(\d+)\s*天.*(缺货|缺料)|预计.*?(\d+)\s*天/i.exec(sourceText);
+  const dayMatch = await /(\d+)\s*天.*(缺货|缺料)|预计.*?(\d+)\s*天/i.exec(sourceText);
   const shortageWithinDays = Number(dayMatch?.[1] ?? dayMatch?.[3] ?? 0) || 7;
   const maxOrderAmount = Number(amountMatch[2]) * (amountMatch[3] === "万" ? 10000 : 1);
   const supplierRating = /(B级|B 级)/.test(sourceText) ? "B" : /(C级|C 级)/.test(sourceText) ? "C" : "A";
@@ -746,12 +746,12 @@ function parsePurchaseAgentDefinition(sourceText: string): WorkflowAgentDefiniti
   };
 }
 
-function parseReportAgentDefinition(sourceText: string): WorkflowAgentDefinition {
-  const cron = parseScheduleCron(sourceText);
+async function parseReportAgentDefinition(sourceText: string): Promise<WorkflowAgentDefinition> {
+  const cron = await parseScheduleCron(sourceText);
   if (!cron) {
     return { ok: false, message: "请补充计划执行时间，例如每天早上 7 点" };
   }
-  const timeRange = /(\d+)\s*天/.exec(sourceText)?.[1] ? "last_30_days" : "last_30_days";
+  const timeRange = (await /(\d+)\s*天/.exec(sourceText))?.[1] ? "last_30_days" : "last_30_days";
   const groupBy = /客户/.test(sourceText) ? "customer" : /产品|物料/.test(sourceText) ? "product" : /状态/.test(sourceText) ? "status" : "customer";
   const reportType = /销售/.test(sourceText) ? "sales_summary" : /采购/.test(sourceText) ? "purchase_summary" : "sales_summary";
   const title = reportType === "sales_summary" ? "销售订单金额客户分布统计" : "采购订单统计报告";
@@ -776,8 +776,8 @@ function parseReportAgentDefinition(sourceText: string): WorkflowAgentDefinition
   };
 }
 
-function parseScheduleCron(sourceText: string) {
-  const hourMatch = /(\d{1,2})\s*点/.exec(sourceText);
+async function parseScheduleCron(sourceText: string) {
+  const hourMatch = await /(\d{1,2})\s*点/.exec(sourceText);
   if (/每天/.test(sourceText) && hourMatch) {
     return `0 ${Math.min(23, Number(hourMatch[1]))} * * *`;
   }
@@ -803,22 +803,22 @@ function safeJson(value: string) {
   }
 }
 
-function addColumnIfMissing(database: DatabaseSync, table: string, column: string, definition: string) {
-  const columns = database.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+async function addColumnIfMissing(database: Database, table: string, column: string, definition: string) {
+  const columns = (await database.prepare(`PRAGMA table_info(${table})`).all()) as Array<{ name: string }>;
   if (!columns.some((item) => item.name === column)) {
-    database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    await database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
   }
 }
 
-function shouldRunAgent(agent: ErpAiAgent, force: boolean) {
+async function shouldRunAgent(agent: ErpAiAgent, force: boolean) {
   if (force) return true;
   if (agent.trigger_type !== "schedule") return true;
   const strategy = safeJson(agent.strategy_json) as { schedule_cron?: string };
-  return isScheduleDue(strategy.schedule_cron, agent.last_run_at);
+  return await isScheduleDue(strategy.schedule_cron, agent.last_run_at);
 }
 
-function isScheduleDue(cron: string | undefined, lastRunAt: string | null) {
-  const match = /^(\d+)\s+(\d+)\s+\*\s+\*\s+\*$/.exec(cron ?? "");
+async function isScheduleDue(cron: string | undefined, lastRunAt: string | null) {
+  const match = await /^(\d+)\s+(\d+)\s+\*\s+\*\s+\*$/.exec(cron ?? "");
   if (!match) return false;
   const now = new Date();
   const minute = Number(match[1]);
@@ -839,26 +839,26 @@ function inferActionType(agent: ErpAiAgent) {
   return "create_purchase_order_draft_proposal";
 }
 
-function runReportAgent(database: DatabaseSync, agent: ErpAiAgent) {
+async function runReportAgent(database: Database, agent: ErpAiAgent) {
   const strategy = safeJson(agent.strategy_json) as { report_type?: string; time_range?: string; group_by?: string };
   const reportType = strategy.report_type ?? "sales_summary";
   const groupBy = strategy.group_by ?? "customer";
   const timeRange = strategy.time_range ?? "last_30_days";
   const report = reportType === "purchase_summary"
-    ? buildPurchaseSummaryReport(database, timeRange, groupBy)
-    : buildSalesSummaryReport(database, timeRange, groupBy);
+    ? await buildPurchaseSummaryReport(database, timeRange, groupBy)
+    : await buildSalesSummaryReport(database, timeRange, groupBy);
   const now = new Date().toISOString();
-  database.prepare(`
+  await database.prepare(`
     INSERT INTO erp_ai_agent_runs(agent_id, action_type, status, title, output_json, output_markdown, created_at)
     VALUES (?, 'generate_report', 'completed', ?, ?, ?, ?)
   `).run(agent.id, report.title, JSON.stringify(report.rows), report.markdown, now);
   return { ok: true, message: `已生成报告：${report.title}` };
 }
 
-function buildSalesSummaryReport(database: DatabaseSync, timeRange: string, groupBy: string) {
+async function buildSalesSummaryReport(database: Database, timeRange: string, groupBy: string) {
   const where = reportTimeWhere(timeRange, "so.order_date");
   const groupExpr = groupBy === "product" ? "i.name" : groupBy === "status" ? "so.status" : "c.name";
-  const rows = database.prepare(`
+  const rows = (await database.prepare(`
     SELECT ${groupExpr} AS label, COUNT(DISTINCT so.id) AS order_count,
       ROUND(SUM(sol.line_amount), 0) AS amount,
       SUM(sol.qty_ordered) AS ordered_qty,
@@ -871,7 +871,7 @@ function buildSalesSummaryReport(database: DatabaseSync, timeRange: string, grou
     GROUP BY ${groupExpr}
     ORDER BY amount DESC
     LIMIT 30
-  `).all(...where.params) as Array<{ label: string; order_count: number; amount: number; ordered_qty: number; shipped_qty: number }>;
+  `).all(...where.params)) as Array<{ label: string; order_count: number; amount: number; ordered_qty: number; shipped_qty: number }>;
   const title = "最近30天销售订单金额按客户分布";
   return {
     title,
@@ -884,10 +884,10 @@ function buildSalesSummaryReport(database: DatabaseSync, timeRange: string, grou
   };
 }
 
-function buildPurchaseSummaryReport(database: DatabaseSync, timeRange: string, groupBy: string) {
+async function buildPurchaseSummaryReport(database: Database, timeRange: string, groupBy: string) {
   const where = reportTimeWhere(timeRange, "po.order_date");
   const groupExpr = groupBy === "item" ? "i.name" : groupBy === "status" ? "po.status" : "s.name";
-  const rows = database.prepare(`
+  const rows = (await database.prepare(`
     SELECT ${groupExpr} AS label, COUNT(DISTINCT po.id) AS order_count,
       ROUND(SUM(pol.line_amount), 0) AS amount,
       SUM(pol.qty_ordered) AS ordered_qty,
@@ -900,7 +900,7 @@ function buildPurchaseSummaryReport(database: DatabaseSync, timeRange: string, g
     GROUP BY ${groupExpr}
     ORDER BY amount DESC
     LIMIT 30
-  `).all(...where.params) as Array<{ label: string; order_count: number; amount: number; ordered_qty: number; received_qty: number }>;
+  `).all(...where.params)) as Array<{ label: string; order_count: number; amount: number; ordered_qty: number; received_qty: number }>;
   const title = "最近30天采购订单统计";
   return {
     title,
@@ -944,24 +944,24 @@ function proposalLines(value: string): ErpAiDecisionLine[] {
   }
 }
 
-function supplierById(database: DatabaseSync, supplierId: number) {
-  return database.prepare("SELECT * FROM erp_suppliers WHERE id = ?").get(supplierId) as SupplierContext | undefined;
+async function supplierById(database: Database, supplierId: number) {
+  return (await database.prepare("SELECT * FROM erp_suppliers WHERE id = ?").get(supplierId)) as SupplierContext | undefined;
 }
 
-function nextDecisionNo(database: DatabaseSync) {
-  return `AI-${compactDate(new Date())}-${String(count(database, "erp_ai_decisions") + 1).padStart(4, "0")}`;
+async function nextDecisionNo(database: Database) {
+  return `AI-${compactDate(new Date())}-${String(await count(database, "erp_ai_decisions") + 1).padStart(4, "0")}`;
 }
 
-function nextAgentNo(database: DatabaseSync) {
-  return `AGT-${compactDate(new Date())}-${String(count(database, "erp_ai_agents") + 1).padStart(4, "0")}`;
+async function nextAgentNo(database: Database) {
+  return `AGT-${compactDate(new Date())}-${String(await count(database, "erp_ai_agents") + 1).padStart(4, "0")}`;
 }
 
-function nextPurchaseOrderNo(database: DatabaseSync) {
-  return `PO-AI-${compactDate(new Date())}-${String(count(database, "erp_purchase_orders") + 1).padStart(4, "0")}`;
+async function nextPurchaseOrderNo(database: Database) {
+  return `PO-AI-${compactDate(new Date())}-${String(await count(database, "erp_purchase_orders") + 1).padStart(4, "0")}`;
 }
 
-function count(database: DatabaseSync, table: string) {
-  return (database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get() as { count: number }).count;
+async function count(database: Database, table: string) {
+  return ((await database.prepare(`SELECT COUNT(*) AS count FROM ${table}`).get()) as { count: number }).count;
 }
 
 function compatibleCategory(code: string, name: string) {

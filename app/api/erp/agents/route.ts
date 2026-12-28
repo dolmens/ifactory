@@ -6,7 +6,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 export async function GET() {
-  return NextResponse.json({ agents: getErpAiAgents(db()) });
+  return NextResponse.json({ agents: await getErpAiAgents(await db()) });
 }
 
 export async function POST(request: Request) {
@@ -15,6 +15,6 @@ export async function POST(request: Request) {
   if (!sourceText) {
     return NextResponse.json({ ok: false, message: "智能体定义不能为空" }, { status: 400 });
   }
-  const result = createErpAiAgentFromText(db(), sourceText);
+  const result = await createErpAiAgentFromText(await db(), sourceText);
   return NextResponse.json(result, { status: result.ok ? 200 : 400 });
 }

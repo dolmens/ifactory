@@ -1,40 +1,76 @@
 import fs from "node:fs";
 import path from "node:path";
-import { DatabaseSync } from "node:sqlite";
+import {
+  createDatabase,
+  createReadyDatabase,
+  isLocalDatabaseUrl,
+  resolveDatabaseConfig,
+  shouldAutoSeedDatabase,
+  shouldAutoSetupDatabase,
+  type Database
+} from "./database";
 import type { Alarm, ControlAction, ControlRule, Device, Snapshot, Tag } from "./types";
 import { getInjectedFaults, runSimulation } from "./simulation";
 import { initializeMesSchema, seedMesIfNeeded } from "./mes-simulation";
 import { initializeErpSchema, seedErpIfNeeded } from "./erp-simulation";
-import { initializeErpAiSchema } from "./erp-ai";
+import { ensureDefaultPurchaseAgent, initializeErpAiSchema } from "./erp-ai";
 
 const dataDir = path.join(process.cwd(), "data");
-const dbPath = path.join(dataDir, "ifactory.sqlite");
+const databaseConfig = resolveDatabaseConfig();
+const localDatabase = isLocalDatabaseUrl(databaseConfig.url);
+const autoSetupDatabase = shouldAutoSetupDatabase();
 
-let dbInstance: DatabaseSync | null = null;
+let databaseInstance: Database | null = null;
+let readyPromise: Promise<void> | null = null;
 
-export function db() {
-  if (!fs.existsSync(dataDir)) {
-    fs.mkdirSync(dataDir, { recursive: true });
+export function db(): Database {
+  if (!databaseInstance) {
+    if (localDatabase && databaseConfig.url.startsWith("file:")) {
+      fs.mkdirSync(dataDir, { recursive: true });
+    }
+
+    const rawDatabase = createDatabase(databaseConfig);
+    readyPromise = autoSetupDatabase
+      ? initializeDatabase(rawDatabase)
+      : Promise.resolve().then(() => {
+          console.info("[db] 已跳过启动自动建表和播种；如需初始化，请执行 npm run db:seed 或 npm run db:reseed:turso。");
+        });
+    databaseInstance = createReadyDatabase(rawDatabase, readyPromise);
   }
 
-  if (!dbInstance) {
-    dbInstance = new DatabaseSync(dbPath);
-    dbInstance.exec("PRAGMA journal_mode = WAL");
-    dbInstance.exec("PRAGMA foreign_keys = ON");
-    initializeSchema(dbInstance);
-    initializeMesSchema(dbInstance);
-    initializeErpSchema(dbInstance);
-    initializeErpAiSchema(dbInstance);
-    seedIfNeeded(dbInstance);
-    seedMesIfNeeded(dbInstance);
-    seedErpIfNeeded(dbInstance);
-  }
-
-  return dbInstance;
+  return databaseInstance;
 }
 
-function initializeSchema(database: DatabaseSync) {
-  database.exec(`
+export async function setupDatabase(
+  database: Database,
+  options: { seed?: boolean } = {}
+) {
+  const seed = options.seed ?? shouldAutoSeedDatabase();
+
+  if (isLocalDatabaseUrl(databaseConfig.url)) {
+    await database.exec("PRAGMA journal_mode = WAL");
+    await database.exec("PRAGMA foreign_keys = ON");
+  }
+
+  await initializeSchema(database);
+  await initializeMesSchema(database);
+  await initializeErpSchema(database);
+  await initializeErpAiSchema(database);
+  await ensureDefaultPurchaseAgent(database);
+
+  if (seed) {
+    await seedIfNeeded(database);
+    await seedMesIfNeeded(database);
+    await seedErpIfNeeded(database);
+  }
+}
+
+async function initializeDatabase(database: Database) {
+  await setupDatabase(database);
+}
+
+async function initializeSchema(database: Database) {
+  await database.exec(`
     CREATE TABLE IF NOT EXISTS devices (
       id TEXT PRIMARY KEY,
       name TEXT NOT NULL,
@@ -135,12 +171,10 @@ function initializeSchema(database: DatabaseSync) {
     CREATE INDEX IF NOT EXISTS idx_alarms_status_time ON alarms(status, triggered_at);
     CREATE INDEX IF NOT EXISTS idx_control_actions_device_time ON control_actions(device_id, created_at);
   `);
-
-  database.exec("PRAGMA optimize");
 }
 
-function seedIfNeeded(database: DatabaseSync) {
-  const count = database.prepare("SELECT COUNT(*) AS count FROM devices").get() as { count: number };
+async function seedIfNeeded(database: Database) {
+  const count = (await database.prepare("SELECT COUNT(*) AS count FROM devices").get()) as { count: number };
   if (count.count > 0) {
     return;
   }
@@ -174,7 +208,7 @@ function seedIfNeeded(database: DatabaseSync) {
   `);
   for (const device of devices) {
     const [id, name, code, type, area, stage, mode, command, actual, speed, health] = device;
-    insertDevice.run(id, name, code, type, area, stage, mode, command, actual, health, speed, speed, now);
+    await insertDevice.run(id, name, code, type, area, stage, mode, command, actual, health, speed, speed, now);
   }
 
   const tags: Array<[string, string, string, string, string, string, number, number | null, number | null, number | null, number | null]> = [
@@ -204,7 +238,7 @@ function seedIfNeeded(database: DatabaseSync) {
     INSERT INTO tags VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
   `);
   for (const tag of tags) {
-    insertTag.run(...tag);
+    await insertTag.run(...tag);
   }
 
   const rules = [
@@ -218,7 +252,7 @@ function seedIfNeeded(database: DatabaseSync) {
 
   const insertRule = database.prepare("INSERT INTO control_rules VALUES (?, ?, ?, ?, ?, ?, NULL)");
   for (const rule of rules) {
-    insertRule.run(...rule);
+    await insertRule.run(...rule);
   }
 
   const insertReading = database.prepare("INSERT INTO tag_readings(tag_id, value, granularity, recorded_at) VALUES (?, ?, 'minute', ?)");
@@ -226,36 +260,36 @@ function seedIfNeeded(database: DatabaseSync) {
     const recordedAt = new Date(Date.now() - minute * 60_000).toISOString();
     for (const tag of tags) {
       const wave = Math.sin((240 - minute) / 18 + tag[0].length) * 0.08;
-      insertReading.run(tag[0], round(tag[6] * (1 + wave), 2), recordedAt);
+      await insertReading.run(tag[0], round(tag[6] * (1 + wave), 2), recordedAt);
     }
   }
 
-  database.prepare("INSERT INTO simulation_state VALUES ('last_tick', ?, ?)").run(JSON.stringify(Date.now()), now);
+  await database.prepare("INSERT INTO simulation_state VALUES ('last_tick', ?, ?)").run(JSON.stringify(Date.now()), now);
 }
 
-export function getSnapshot(): Snapshot {
-  const database = db();
-  runSimulation(database);
+export async function getSnapshot(): Promise<Snapshot> {
+  const database = await db();
+  await runSimulation(database);
 
-  const devices = database.prepare("SELECT * FROM devices ORDER BY area, process_stage, name").all() as Device[];
-  const tags = database.prepare("SELECT * FROM tags WHERE enabled = 1 ORDER BY name").all() as Tag[];
-  const alarms = database
+  const devices = (await database.prepare("SELECT * FROM devices ORDER BY area, process_stage, name").all()) as Device[];
+  const tags = (await database.prepare("SELECT * FROM tags WHERE enabled = 1 ORDER BY name").all()) as Tag[];
+  const alarms = (await database
     .prepare("SELECT * FROM alarms WHERE status != 'cleared' ORDER BY triggered_at DESC LIMIT 20")
-    .all() as Alarm[];
-  const faults = getInjectedFaults(database);
-  const rules = database.prepare("SELECT * FROM control_rules ORDER BY priority").all() as ControlRule[];
-  const actions = database
+    .all()) as Alarm[];
+  const faults = await getInjectedFaults(database);
+  const rules = (await database.prepare("SELECT * FROM control_rules ORDER BY priority").all()) as ControlRule[];
+  const actions = (await database
     .prepare("SELECT * FROM control_actions ORDER BY created_at DESC LIMIT 20")
-    .all() as ControlAction[];
+    .all()) as ControlAction[];
 
   const totalDevices = devices.length;
   const runningDevices = devices.filter((device) => device.actual_state === "running").length;
   const onlineDevices = devices.filter((device) => device.online_status === "online").length;
   const activeAlarms = alarms.filter((alarm) => alarm.status === "active").length;
   const criticalAlarms = alarms.filter((alarm) => alarm.severity === "critical" || alarm.severity === "emergency").length;
-  const controlActionsToday = database
+  const controlActionsToday = (await database
     .prepare("SELECT COUNT(*) AS count FROM control_actions WHERE created_at > datetime('now', 'start of day')")
-    .get() as { count: number };
+    .get()) as { count: number };
   const workshopLoad = average(tags.filter((tag) => tag.tag_type === "spindle_load").map((tag) => tag.current_value));
   const energyKw = tags
     .filter((tag) => tag.tag_type === "current" || tag.tag_type === "spindle_load")
@@ -282,20 +316,20 @@ export function getSnapshot(): Snapshot {
     rules,
     actions,
     charts: {
-      spindleLoad: chart(database, "mill-spindle-load"),
-      coolantLevel: chart(database, "coolant-level"),
-      hydraulicPressure: chart(database, "hydraulic-pressure"),
-      furnaceTemperature: chart(database, "furnace-temp")
+      spindleLoad: await chart(database, "mill-spindle-load"),
+      coolantLevel: await chart(database, "coolant-level"),
+      hydraulicPressure: await chart(database, "hydraulic-pressure"),
+      furnaceTemperature: await chart(database, "furnace-temp")
     }
   };
 }
 
-function chart(database: DatabaseSync, tagId: string) {
-  return database
+async function chart(database: Database, tagId: string) {
+  return (await database
     .prepare(
       "SELECT recorded_at AS time, value FROM tag_readings WHERE tag_id = ? ORDER BY recorded_at DESC LIMIT 60"
     )
-    .all(tagId)
+    .all(tagId))
     .reverse() as Array<{ time: string; value: number }>;
 }
 
