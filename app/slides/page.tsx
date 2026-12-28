@@ -4,6 +4,10 @@ import { useEffect, useMemo, useState } from "react";
 import styles from "./slides.module.css";
 
 const slides = [
+  { id: "ai", kicker: "00 / AI Foundation", title: "AI是什么", claim: "" },
+  { id: "aiUsage", kicker: "00.1 / AI Usage", title: "如何使用AI", claim: "" },
+  { id: "agentPlatform", kicker: "00.2 / Agent Platform", title: "Agent Platform", claim: "" },
+  { id: "agentIntro", kicker: "00.3 / Agent", title: "Agent", claim: "" },
   { id: "cover", kicker: "Enterprise Agent", title: "企业智能体解决方案", claim: "从预定义流程，走向目标导向的动态执行" },
   { id: "thesis", kicker: "01 / 主命题", title: "企业 AI 落地的难点，不是模型不强", claim: "真正的落地瓶颈，是 AI 缺少企业业务上下文、实时状态、可调用工具和私有经营逻辑。" },
   { id: "workflow", kicker: "02 / Workflow", title: "Workflow 的核心，是用预定义流程组织工作", claim: "它适合稳定、确定、可提前建模的业务，但真实经营越来越多地发生在预设流程之外。" },
@@ -20,6 +24,39 @@ const transitionModes = [
   ["业务上下文缺失", "AI 不懂企业", "客户、产品、权限、流程、战略和经营逻辑没有进入模型上下文"],
   ["执行闭环缺失", "AI 只能建议", "大量应用停留在问答和内容生成，无法跨系统推动业务结果"],
   ["组织能力缺失", "Know-how 难复制", "绩优经验、判断条件、行动策略和质量标准没有被工程化"]
+];
+
+const aiAbilities = [
+  ["海量的知识储备", "能理解语言、概念、经验、文档和跨领域信息。"],
+  ["超强的逻辑能力", "能进行分析、推理、归纳、规划，并生成答案、方案或内容。"]
+];
+
+const aiModels = ["DeepSeek", "通义千问", "豆包"];
+
+const aiUsageSteps = [
+  "告知 AI 当前情况",
+  "提出诉求",
+  "AI 要求补充信息",
+  "配合提供补充信息",
+  "AI 给出方案",
+  "执行方案",
+  "反馈结果给 AI",
+  "AI 提出修正方案"
+];
+
+const agentPlatformItems = [
+  ["数据画像", "把用户描述、业务数据、历史记录和实时状态组织成 AI 可理解的上下文"],
+  ["问题封装", "将数据画像、工具接口以及问题上下文组装发送给 AI"],
+  ["工具接口", "将系统拥有的能力整理出来告知 AI；收到 AI 指令后，即开始执行对应接口"],
+  ["执行闭环", "收到 AI 回复，根据需要提供数据或者执行工具"]
+];
+
+const agentIntroItems = [
+  ["目标驱动", "因目标而存在"],
+  ["方案规划", "附带数据画像、工具清单、上下文询问 AI：我该怎么做"],
+  ["发送数据", "根据 AI 需要补充数据"],
+  ["工具调用", "根据 AI 指令调用接口、触发动作"],
+  ["反馈修正", "将执行结果反馈给 AI，形成下一轮修正或确认"]
 ];
 
 const workflowLimits = [
@@ -112,6 +149,10 @@ export default function SlidesPage() {
       </header>
 
       <section className={styles.slideShell} aria-live="polite">
+        {current.id === "ai" && <AiSlide />}
+        {current.id === "aiUsage" && <AiUsageSlide />}
+        {current.id === "agentPlatform" && <AgentPlatformSlide />}
+        {current.id === "agentIntro" && <AgentIntroSlide />}
         {current.id === "cover" && <CoverSlide />}
         {current.id === "thesis" && <ThesisSlide />}
         {current.id === "workflow" && <WorkflowSlide />}
@@ -154,6 +195,118 @@ function SlideIntro({ kicker, title, claim }: { kicker: string; title: string; c
       <h1>{title}</h1>
       <p>{claim}</p>
     </div>
+  );
+}
+
+function AiSlide() {
+  return (
+    <article className={cx(styles.slide, styles.aiSlide)}>
+      <div className={styles.aiCopy}>
+        <span className={styles.kicker}>00 / AI Foundation</span>
+        <h1>AI是什么</h1>
+      </div>
+      <div className={styles.aiBoard}>
+        <div className={styles.aiCore} aria-hidden="true">
+          <span>AI</span>
+          <strong>知识 × 逻辑</strong>
+        </div>
+        <div className={styles.aiAbilityGrid}>
+          {aiAbilities.map(([title, text], index) => (
+            <section key={title} className={styles.aiAbility}>
+              <span>{String(index + 1).padStart(2, "0")}</span>
+              <h2>{title}</h2>
+              <p>{text}</p>
+            </section>
+          ))}
+        </div>
+        <div className={styles.aiModels}>
+          <span>实现</span>
+          {aiModels.map((model) => (
+            <strong key={model}>{model}</strong>
+          ))}
+        </div>
+      </div>
+    </article>
+  );
+}
+
+function AiUsageSlide() {
+  return (
+    <article className={cx(styles.slide, styles.aiUsageSlide)}>
+      <div className={styles.aiUsageTitle}>
+        <span className={styles.kicker}>00.1 / AI Usage</span>
+        <h1>如何使用AI</h1>
+      </div>
+      <div className={styles.aiUsageFlow}>
+        {aiUsageSteps.map((step, index) => (
+          <section key={step} className={styles.aiUsageStep}>
+            <span>{String(index + 1).padStart(2, "0")}</span>
+            <h2>{step}</h2>
+          </section>
+        ))}
+      </div>
+      <div className={styles.aiUsageLoop}>
+        <strong>表达清楚</strong>
+        <i />
+        <strong>补充上下文</strong>
+        <i />
+        <strong>执行后反馈</strong>
+      </div>
+    </article>
+  );
+}
+
+function AgentPlatformSlide() {
+  return (
+    <article className={cx(styles.slide, styles.agentPlatformSlide)}>
+      <div className={styles.agentPlatformTitle}>
+        <span className={styles.kicker}>00.2 / Agent Platform</span>
+        <h1>Agent Platform</h1>
+      </div>
+      <div className={styles.agentPlatformBoard}>
+        <section className={styles.agentPlatformCore}>
+          <span>平台化</span>
+          <strong>把对话过程，封装成可运行的智能任务</strong>
+        </section>
+        <div className={styles.agentPlatformGrid}>
+          {agentPlatformItems.map(([title, text], index) => (
+            <section key={title} className={styles.agentPlatformItem}>
+              <span>{String(index + 1).padStart(2, "0")}</span>
+              <h2>{title}</h2>
+              <p>{text}</p>
+            </section>
+          ))}
+        </div>
+      </div>
+      <p className={styles.agentPlatformStatement}>Agent Platform 承接“人与 AI 的反复交互”，把数据画像、问题封装、工具接口和执行反馈变成可复用的智能体能力。</p>
+    </article>
+  );
+}
+
+function AgentIntroSlide() {
+  return (
+    <article className={cx(styles.slide, styles.agentIntroSlide)}>
+      <div className={styles.agentIntroTitle}>
+        <span className={styles.kicker}>00.3 / Agent</span>
+        <h1>Agent</h1>
+      </div>
+      <div className={styles.agentIntroBoard}>
+        <section className={styles.agentIntroCore}>
+          <span>Agent</span>
+          <strong>围绕目标持续行动的智能体</strong>
+        </section>
+        <div className={styles.agentIntroGrid}>
+          {agentIntroItems.map(([title, text], index) => (
+            <section key={title} className={styles.agentIntroItem}>
+              <span>{String(index + 1).padStart(2, "0")}</span>
+              <h2>{title}</h2>
+              <p>{text}</p>
+            </section>
+          ))}
+        </div>
+      </div>
+      <p className={styles.agentIntroStatement}>Agent 因目标而存在：它围绕目标不断规划、补充数据、调用工具，并根据反馈持续修正。</p>
+    </article>
   );
 }
 
